@@ -3795,7 +3795,8 @@ private struct HootzSettingsView: View {
                 }
                 .disabled(engineSettings.qwenDownloadInProgress
                           || engineSettings.qwenVerificationInProgress
-                          || engineSettings.qwenRemovalInProgress)
+                          || engineSettings.qwenRemovalInProgress
+                          || engineSettings.selfTestInProgress)
 
                 // One measured line per size, so both are visible whichever
                 // one is selected. Byte totals come from the off-main disk
@@ -3958,9 +3959,12 @@ private struct HootzSettingsView: View {
                 .foregroundStyle(.secondary)
         case .downloading(let progress):
             ProgressView(value: progress)
-            Text(progress >= 0.99
+            // Built as a plain String first: a ternary mixing an interpolated
+            // and a plain literal is needlessly hard for the type checker.
+            let progressText: String = progress >= 0.99
                 ? "Downloaded — checking every file's checksum…"
-                : "\(percentText(progress)) downloaded")
+                : percentText(progress) + " downloaded"
+            Text(progressText)
                 .font(.caption)
                 .foregroundStyle(.secondary)
             Button {
@@ -3979,15 +3983,15 @@ private struct HootzSettingsView: View {
                 .foregroundStyle(HootzStateTone.danger)
                 .fixedSize(horizontal: false, vertical: true)
         case .missing, .incomplete:
+            // Same care as above: the title is a String, not a literal
+            // ternary with an interpolated branch.
+            let downloadTitle: String = qwenControlState == .incomplete
+                ? "Resume download"
+                : "Download model (about \(selection.approximateDownloadBytes.formatted(.byteCount(style: .file))))"
             Button {
                 downloadQwenModel()
             } label: {
-                Label(
-                    qwenControlState == .incomplete
-                        ? "Resume download"
-                        : "Download model (about \(selection.approximateDownloadBytes.formatted(.byteCount(style: .file))))",
-                    systemImage: "square.and.arrow.down"
-                )
+                Label(downloadTitle, systemImage: "square.and.arrow.down")
             }
             Text(qwenDownloadExplanation(status))
                 .font(.caption)
@@ -4244,8 +4248,11 @@ private struct HootzSettingsView: View {
                     .font(.caption)
                     .foregroundStyle(.secondary)
             case .loaded, .responding:
-                Text("Weights loaded\(Self.durationText(checkpoint.loadMilliseconds).map { " in \($0)" } ?? ""). "
-                    + "Waiting for the test reply… \(Int(sinceStage)) s")
+                let loadedSuffix = Self.durationText(checkpoint.loadMilliseconds).map { " in \($0)" } ?? ""
+                let waitingText = checkpoint.engine == .qwen3
+                    ? "Weights loaded\(loadedSuffix). Waiting for the test reply… \(Int(sinceStage)) s"
+                    : "Waiting for Apple Intelligence to reply… \(Int(sinceStage)) s"
+                Text(waitingText)
                     .font(.caption)
                     .foregroundStyle(.secondary)
             case .passed, .failed:
@@ -4257,9 +4264,7 @@ private struct HootzSettingsView: View {
     /// nil while no useful statement can be made (no checkpoint, or the very
     /// first instants of one).
     private func selfTestSummary(_ checkpoint: ModelSelfTestCheckpoint) -> String? {
-        let name = engineSettings.selfTestEngine == .appleIntelligence && checkpoint.engine == .appleIntelligence
-            ? "Apple Intelligence"
-            : selfTestName(checkpoint)
+        let name = selfTestName(checkpoint)
         let when = checkpoint.stageUpdatedAt.formatted(date: .abbreviated, time: .shortened)
 
         if checkpoint.isInterrupted {
@@ -4327,134 +4332,11 @@ private struct HootzSettingsView: View {
     /// "8.2 s" below a minute, then "1 m 05 s".
     private static func durationText(_ milliseconds: Int64?) -> String? {
         guard let milliseconds, milliseconds >= 0 else { return nil }
-        let tenths = (milliseconds + 50) / 100
+        let tenths = Int((milliseconds + 50) / 100)
         if tenths < 600 { return "\(tenths / 10).\(tenths % 10) s" }
-        let totalSeconds = (milliseconds + 500) / 1000
-        return String(format: "%d m %02d s", totalSeconds / 60, totalSeconds % 60)
-    }
-
-    /// Controls follow disk truth unless a download is running or the last
-    /// attempt failed, so the buttons never contradict the row above them.
-    private var qwenControlState: SpeechEngineSettings.QwenModelState {
-        if case .downloading = engineSettings.qwenModelState {
-            return engineSettings.qwenModelState
-        }
-        if engineSettings.qwenSelection.isInstalled() { return .installed }
-        if case .failed(let message) = engineSettings.qwenModelState { return .failed(message) }
-        return .notDownloaded
-    }
-
-    @ViewBuilder
-    private var qwenModelControls: some View {
-        switch qwenControlState {
-        case .notDownloaded:
-            Button {
-                downloadQwenModel()
-            } label: {
-                Label(
-                    "Download model (\(engineSettings.qwenSelection.approximateDownloadBytes.formatted(.byteCount(style: .file))))",
-                    systemImage: "square.and.arrow.down"
-                )
-            }
-            Text("Search and Key points are available without a model download.")
-                .font(.caption)
-                .foregroundStyle(.secondary)
-        case .failed(let message):
-            Button {
-                downloadQwenModel()
-            } label: {
-                Label("Retry download", systemImage: "arrow.clockwise")
-            }
-            Text(message)
-                .font(.caption)
-                .foregroundStyle(HootzStateTone.danger)
-                .fixedSize(horizontal: false, vertical: true)
-        case .downloading(let progress):
-            ProgressView(value: progress)
-            if progress >= 0.99 {
-                Text("Checking model files…")
-                    .font(.caption)
-                    .foregroundStyle(.secondary)
-            } else {
-                Text("\(Int((min(max(progress, 0), 1) * 100).rounded(.down)))% downloaded")
-                    .font(.caption)
-                    .foregroundStyle(.secondary)
-            }
-            Button {
-                QwenAskModelDownloader.shared.cancel()
-            } label: {
-                Label("Stop download", systemImage: "pause.circle")
-            }
-        case .installed:
-            Button {
-                verifyQwenModel()
-            } label: {
-                Label(engineSettings.qwenVerificationInProgress ? "Checking model files…" : "Verify install",
-                      systemImage: "checkmark.seal")
-            }
-            .disabled(engineSettings.qwenVerificationInProgress)
-        }
-        if !engineSettings.qwenDownloadInProgress,
-           FileManager.default.fileExists(atPath: engineSettings.qwenSelection.repoCacheDirectory.path) {
-            Button(role: .destructive) {
-                removeQwenModel()
-            } label: {
-                Label("Remove selected model", systemImage: "trash")
-            }
-            .disabled(engineSettings.qwenVerificationInProgress)
-        }
-    }
-
-    private func downloadQwenModel() {
-        guard !engineSettings.qwenDownloadInProgress, !engineSettings.qwenVerificationInProgress else { return }
-        let selection = engineSettings.qwenSelection
-        qwenNote = nil
-        engineSettings.setQwenModelState(.downloading(0))
-        Task {
-            do {
-                try await QwenAskModelDownloader.shared.download(selection) { fraction in
-                    engineSettings.setQwenModelState(.downloading(fraction))
-                }
-                engineSettings.setQwenModelState(.installed)
-                qwenNote = "Qwen3 \(selection.rawValue) installed."
-            } catch is CancellationError {
-                engineSettings.setQwenModelState(.notDownloaded)
-            } catch {
-                engineSettings.setQwenModelState(
-                    .failed("Download stopped: \(error.localizedDescription)")
-                )
-            }
-            await refreshStorage()
-        }
-    }
-
-    private func verifyQwenModel() {
-        qwenNote = nil
-        Task {
-            do {
-                try await engineSettings.verifyQwenModel()
-                qwenNote = "Model files verified."
-            } catch {
-                qwenNote = error.localizedDescription
-            }
-        }
-    }
-
-    private func removeQwenModel() {
-        let selection = engineSettings.qwenSelection
-        Task {
-            await ModelMemoryArbiter.shared.acquireAskLease()
-            if engineSettings.qwenSelection == selection {
-                do {
-                    qwenNote = try engineSettings.removeQwenModel()
-                        ? "Qwen3 \(selection.rawValue) removed."
-                        : "No model files were found to remove."
-                } catch {
-                    qwenNote = "Could not remove the model: \(error.localizedDescription)"
-                }
-            }
-            await ModelMemoryArbiter.shared.releaseAskLease()
-        }
+        let totalSeconds = Int((milliseconds + 500) / 1000)
+        let seconds = totalSeconds % 60
+        return "\(totalSeconds / 60) m " + (seconds < 10 ? "0" : "") + String(seconds) + " s"
     }
 
     /// M5 controls: the summary language the founder wants, how much the
@@ -4651,6 +4533,12 @@ private struct HootzSettingsView: View {
             LabeledContent("Legacy recording", value: storageBytesText(storageReport?.legacyCAFBytes))
             LabeledContent("Library database", value: storageBytesText(storageReport?.librarySQLiteBytes))
             LabeledContent("Speech model", value: modelStorageText)
+            // Build 37: the C7 "Speech model" figure covers Polyglot-Lion only.
+            // Qwen3 lives in its own cache; both sizes are listed from the
+            // same off-main measurement the intelligence section uses.
+            ForEach(QwenAskWeights.allCases, id: \.self) { size in
+                LabeledContent("Answer model · Qwen3 \(size.rawValue)", value: answerModelBytesText(size))
+            }
             LabeledContent("Free space", value: freeSpaceText)
             LabeledContent("Recording time left", value: storageReport?.estimatedRemainingRecordingText ?? "—")
 
@@ -4718,6 +4606,15 @@ private struct HootzSettingsView: View {
         return bytes.formatted(.byteCount(style: .file))
     }
 
+    /// Build 37: measured bytes of one Qwen3 size's cache directory, from the
+    /// off-main snapshot. "—" until the first measurement has landed.
+    private func answerModelBytesText(_ size: QwenAskWeights) -> String {
+        guard QwenAskSupport.includedInBuild else { return "Not included in this build" }
+        guard let status = engineSettings.qwenInstallStatus[size] else { return "—" }
+        guard let bytes = status.cacheDirectoryBytes, bytes > 0 else { return "Not downloaded" }
+        return bytes.formatted(.byteCount(style: .file))
+    }
+
     private var importedAudioText: String {
         guard let report = storageReport else { return "—" }
         let staged = report.stagedImportsBytes.formatted(.byteCount(style: .file))
@@ -4768,6 +4665,9 @@ private struct HootzSettingsView: View {
                 value: SpeechTranscriber.isAvailable ? "Available" : "Unavailable"
             )
             LabeledContent("Qwen3", value: qwenModelAvailability)
+            // Build 37: the Apple Intelligence availability read is back in
+            // Diagnostics, next to the other runtime capability facts.
+            LabeledContent("Apple Intelligence", value: appleIntelligenceStatus)
             LabeledContent("Build", value: build)
             LabeledContent("Bundle identifier", value: Bundle.main.bundleIdentifier ?? "unknown")
         } header: {
@@ -4777,9 +4677,20 @@ private struct HootzSettingsView: View {
         }
     }
 
+    /// Build 37: read from the cached off-main measurement, and named for
+    /// what it actually is — an exact-size fact ("Installed") or a checksum
+    /// verdict ("Verified this session"), never one dressed as the other.
     private var qwenModelAvailability: String {
         guard QwenAskSupport.includedInBuild else { return "Unavailable in this build" }
-        return engineSettings.qwenSelection.isInstalled() ? "Installed" : "Not downloaded"
+        switch qwenControlState {
+        case .checking: return "Checking…"
+        case .downloading(let progress): return "Downloading · \(percentText(progress))"
+        case .integrityFailed: return "Installed · checksum mismatch"
+        case .incomplete: return "Partially downloaded"
+        case .missing: return "Not downloaded"
+        case .installed: return "Installed"
+        case .verified: return "Verified this session"
+        }
     }
 
     private var assetsSection: some View {

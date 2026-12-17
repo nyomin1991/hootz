@@ -154,7 +154,7 @@ import FoundationModels
 // same `MeetingSummaryEngine` methods as `SpeechProbe.summarizeMeeting` and
 // `SpeechProbe.proposeActionItems`, accepts an optional prompt-language
 // override and an optional engine (the Qwen comparison: the same fixture
-// through `.appleIntelligence` and `.qwen`), and returns the exact prompt plus
+// through `.appleIntelligence` and `.qwen3`), and returns the exact prompt plus
 // validation counts. It never reads or writes meeting storage, so a harness
 // can run the same fixture through the shipping methods without mutating the
 // library. Private Cloud Compute is never used, so an A/B run stays on one
@@ -4239,7 +4239,7 @@ enum SummaryBackend: Equatable, Sendable {
     /// The Build 37 default.
     case appleIntelligence
     /// Qwen3 running locally through MLX — the explicit Settings alternative.
-    case qwen
+    case qwen3
     /// Not produced since Build 32 and never requested in Build 37. The case
     /// stays only so callers that still compare against it keep compiling; a
     /// request for it is answered by Apple Intelligence on the device.
@@ -4250,7 +4250,7 @@ enum SummaryBackend: Equatable, Sendable {
     var usesSystemModel: Bool {
         switch self {
         case .appleIntelligence, .privateCloudCompute: true
-        case .qwen: false
+        case .qwen3: false
         }
     }
 
@@ -4258,7 +4258,7 @@ enum SummaryBackend: Equatable, Sendable {
     var noticeText: String {
         switch self {
         case .appleIntelligence: "Apple Intelligence on this device"
-        case .qwen: "Qwen3 on this device"
+        case .qwen3: "Qwen3 on this device"
         case .privateCloudCompute: "Apple Private Cloud Compute"
         }
     }
@@ -4267,7 +4267,7 @@ enum SummaryBackend: Equatable, Sendable {
     var engineName: String {
         switch self {
         case .appleIntelligence: "Apple Intelligence"
-        case .qwen: "Qwen3"
+        case .qwen3: "Qwen3"
         case .privateCloudCompute: "Apple Private Cloud Compute"
         }
     }
@@ -4287,17 +4287,12 @@ enum SummaryBackend: Equatable, Sendable {
 /// show while the model works.
 ///
 /// `message` is a short human label and never contains transcript text.
-/// `completedChunks` counts transcript parts that are *resolved*: a part that
-/// finished, failed, or was skipped because the engine cannot answer all
-/// count, and the message says which happened. `totalChunks` is fixed for the
-/// run.
+/// `completedChunks` counts finished attempts, including failed ones.
+/// Unattempted parts are reported separately and never counted as completed.
 ///
 /// `didSave` is true on at most one checkpoint per run: the one emitted
-/// immediately after this run persisted a result — a generated summary
-/// (complete, or partial with its disclosure) or a newly stored Key points
-/// fallback. It stays false when an existing summary was kept unchanged, when
-/// the fallback was already stored, and on every failure, so a view never has
-/// to compare summary strings to know whether anything changed.
+/// immediately after this run persisted a generated summary, complete or
+/// partial. Saving fallback Key points does not count as saving a summary.
 struct MeetingSummaryProgress: Equatable, Sendable {
     let message: String
     let completedChunks: Int
@@ -4539,10 +4534,11 @@ enum MeetingSummaryEngine {
     /// The engine a call uses when its caller did not pin one: Apple
     /// Intelligence unless the founder chose Qwen3 in Settings. Resolved once
     /// per call so a run never splits across engines.
-    static func preferredBackend() async -> SummaryBackend {
+    static func preferredBackend(_ requested: SummaryBackend? = nil) async -> SummaryBackend {
+        if let requested { return requested }
         #if PERSONAL_BETA && canImport(MLXFoundationModels)
         let prefersApple = await SpeechEngineSettings.shared.prefersAppleIntelligence
-        return prefersApple ? .appleIntelligence : .qwen
+        return prefersApple ? .appleIntelligence : .qwen3
         #else
         return .appleIntelligence
         #endif
@@ -4567,21 +4563,22 @@ enum MeetingSummaryEngine {
     }
 
     /// A transcript part that yielded nothing usable, for a progress label.
-    /// An engine-level cause is named from fixed, transcript-free copy; a
+    /// Kept short (the meeting reader records one line per checkpoint). An
+    /// engine-level cause is named from fixed, transcript-free copy; a
     /// content-level failure says only that no claim could be verified.
     static func partFailureMessage(_ issue: MeetingInferenceIssue?, part: Int? = nil, total: Int = 1) -> String {
         let subject = part.map { "Part \($0) of \(total)" } ?? "The transcript part"
         guard let issue else {
-            return "\(subject) yielded nothing usable and is not counted as covered."
+            return "\(subject) yielded nothing usable."
         }
         switch issue {
         case .unavailable(let reason):
-            return "\(subject) could not be read — the model is unavailable (\(reason)) — and is not counted as covered."
+            return "\(subject) not read — the model is unavailable (\(reason))."
         case .assetsUnavailable, .contextWindow, .unsupportedLanguage, .rateLimited,
              .concurrentRequests, .inference:
-            return "\(subject) could not be read (\(issue.progressLabel)) and is not counted as covered."
+            return "\(subject) not read — \(issue.progressLabel)."
         default:
-            return "\(subject) yielded no claim that could be verified and is not counted as covered."
+            return "\(subject) yielded no claim that could be verified."
         }
     }
 
@@ -4590,7 +4587,7 @@ enum MeetingSummaryEngine {
     /// spending a doomed request on each.
     private static func isEngineLevelFailure(_ issue: MeetingInferenceIssue?) -> Bool {
         switch issue {
-        case .unavailable?, .assetsUnavailable?, .contextWindow?, .unsupportedLanguage?,
+        case .unavailable?, .assetsUnavailable?, .unsupportedLanguage?,
              .rateLimited?, .concurrentRequests?:
             return true
         default:
@@ -4639,7 +4636,7 @@ enum MeetingSummaryEngine {
     /// Honest availability copy for the system model: a system report, never a
     /// promise that a reply will come. Throws the engine-unavailable issue,
     /// with the system's own reason, when the model says it cannot run.
-    private static func appleAvailabilityReport() throws -> String {
+    private static func appleAvailabilityReport() async throws -> String {
         switch SystemLanguageModel.default.availability {
         case .available:
             return "Apple Intelligence reports it is available — waiting for its reply…"
@@ -4668,7 +4665,8 @@ enum MeetingSummaryEngine {
         progress: ProgressSink
     ) async throws {
         guard backend.usesSystemModel else { return }
-        await progress.report(try appleAvailabilityReport())
+        let report = try await appleAvailabilityReport()
+        await progress.report(report)
     }
 
     /// One guided request to Apple Intelligence. Availability is checked
@@ -4681,16 +4679,20 @@ enum MeetingSummaryEngine {
         generating type: Content.Type,
         options: GenerationOptions
     ) async throws -> Content {
-        _ = try appleAvailabilityReport()
+        _ = try await appleAvailabilityReport()
+        let model = SystemLanguageModel.default
         let context = await appleContextTokens()
         if context > 0 {
-            let needed = MeetingSummarizer.estimatedTokenCount(prompt)
-                + Double(options.maximumResponseTokens ?? 0)
-            if needed > Double(context) {
+            let inputTokens = (try? await model.tokenCount(for: prompt))
+                ?? Int(MeetingSummarizer.estimatedTokenCount(prompt).rounded(.up))
+            let schemaTokens = (try? await model.tokenCount(for: type.generationSchema)) ?? 300
+            let needed = inputTokens + schemaTokens + (options.maximumResponseTokens ?? 0) + 96
+            if needed > context {
                 throw MeetingInferenceIssue.contextWindow
             }
         }
-        let session = LanguageModelSession(model: SystemLanguageModel.default)
+        try Task.checkCancellation()
+        let session = LanguageModelSession(model: model)
         do {
             let response = try await session.respond(to: prompt, generating: type, options: options)
             return response.content
@@ -4750,12 +4752,12 @@ enum MeetingSummaryEngine {
         }
         #if PERSONAL_BETA && canImport(MLXFoundationModels)
         if let meetingModel {
-            return (try await meetingModel.respond(to: prompt, generating: type, options: options), .qwen)
+            return (try await meetingModel.respond(to: prompt, generating: type, options: options), .qwen3)
         }
         let content = try await withQwen(progress: progress) { model in
             try await model.respond(to: prompt, generating: type, options: options)
         }
-        return (content, .qwen)
+        return (content, .qwen3)
         #else
         throw MeetingInferenceIssue.unavailable("Qwen3 is not available in this build.")
         #endif
@@ -4777,7 +4779,7 @@ enum MeetingSummaryEngine {
             language: resolvedLanguage
         )
         let highlights = MeetingSummarizer.extractiveHighlights(forSegments: segments)
-        let backend = requestedBackend ?? await preferredBackend()
+        let backend = await preferredBackend(requestedBackend)
         var processed = 0
 
         func failure(
@@ -4815,9 +4817,11 @@ enum MeetingSummaryEngine {
             )
             if Task.isCancelled { return failure(.cancelled, answeredBy: result.backend) }
             processed = 1
+            var done = progress
+            done.completedChunks = 1
             let generated = result.content
             if generated.claims.isEmpty {
-                await progress.report("The reply contained no claims; nothing can be saved.")
+                await done.report("The reply contained no claims; nothing can be saved.")
                 return failure(.emptyReply, answeredBy: result.backend)
             }
             await progress.report("Reply received — checking every claim against the transcript…")
@@ -4831,8 +4835,6 @@ enum MeetingSummaryEngine {
             let validation = MeetingSummarizer.validateSummary(drafts, segments: segments)
             var effectiveCoverage = coverage
             effectiveCoverage.originalLanguageExcerptCount += validation.excerptFallbackCount
-            var done = progress
-            done.completedChunks = 1
             if validation.summary == nil {
                 await done.report("The reply yielded no claim that could be verified against the transcript.")
             } else {
@@ -4852,10 +4854,10 @@ enum MeetingSummaryEngine {
                 processedChunkCount: 1
             )
         } catch {
-            processed = 1
             let issue = classified(error)
+            processed = isEngineLevelFailure(issue) || issue == .cancelled ? 0 : 1
             var done = progress
-            done.completedChunks = 1
+            done.completedChunks = processed
             await done.report(partFailureMessage(issue, part: 1, total: 1))
             return failure(issue)
         }
@@ -4885,8 +4887,9 @@ enum MeetingSummaryEngine {
         backend requestedBackend: SummaryBackend? = nil,
         progress: ProgressSink = ProgressSink()
     ) async -> SummaryAttempt {
-        var progress = progress
-        progress.totalChunks = chunks.count
+        let progress = ProgressSink(
+            callback: progress.callback, completedChunks: 0, totalChunks: chunks.count
+        )
         if chunks.count == 1 {
             let chunk = chunks[0]
             return await summarize(
@@ -4899,10 +4902,10 @@ enum MeetingSummaryEngine {
             )
         }
         let all = chunks.flatMap { $0 }
-        let backend = requestedBackend ?? await preferredBackend()
+        let backend = await preferredBackend(requestedBackend)
 
         switch backend {
-        case .qwen:
+        case .qwen3:
             #if PERSONAL_BETA && canImport(MLXFoundationModels)
             do {
                 return try await withQwen(progress: progress) { model in
@@ -4918,11 +4921,10 @@ enum MeetingSummaryEngine {
                 }
             } catch {
                 let issue = classified(error)
-                progress.completedChunks = chunks.count
                 await progress.report("No transcript part was read (\(issue.progressLabel)).")
                 return SummaryAttempt(
                     prompt: "", language: language ?? MeetingSummarizer.promptLanguage(for: all),
-                    backend: .qwen, coverage: MeetingSummarizer.coverage(all: all, covered: []),
+                    backend: .qwen3, coverage: MeetingSummarizer.coverage(all: all, covered: []),
                     summary: nil, citedLineNumbers: [], acceptedClaimCount: 0, rejectedClaimCount: 0,
                     highlights: MeetingSummarizer.extractiveHighlights(forSegments: all),
                     issue: issue, processedChunkCount: 0
@@ -5062,8 +5064,6 @@ enum MeetingSummaryEngine {
             try await reportSystemModelAvailability(backend, progress: progress)
         } catch {
             let issue = classified(error)
-            processed = total
-            progress.completedChunks = processed
             await progress.report("No transcript part was read (\(issue.progressLabel)).")
             return failure(issue, prompt: "")
         }
@@ -5089,10 +5089,8 @@ enum MeetingSummaryEngine {
                 // The engine itself cannot answer; resolve the rest without a
                 // doomed request each. They still count as not covered.
                 failedChunkCount += 1
-                processed += 1
-                progress.completedChunks = processed
                 await progress.report(
-                    "Part \(part) of \(total) was not read (\(engineIssue.progressLabel)) and is not counted as covered."
+                    "Part \(part) of \(total) not read — \(engineIssue.progressLabel)."
                 )
                 offset += chunk.count
                 continue
@@ -5260,7 +5258,7 @@ enum MeetingSummaryEngine {
         let fallback = MeetingSummarizer.defaultTitle(for: meeting)
         let resolvedLanguage = language ?? MeetingSummarizer.promptLanguage(forText: summary)
         let prompt = MeetingSummarizer.titlePrompt(summary: summary, language: resolvedLanguage)
-        let backend = requestedBackend ?? await preferredBackend()
+        let backend = await preferredBackend(requestedBackend)
 
         func fallbackAttempt(
             _ issue: MeetingInferenceIssue?,
@@ -5355,7 +5353,7 @@ enum MeetingSummaryEngine {
         // the reasons into an honest notice. Every pass keeps the full shape
         // check, so a partial reply is still a partial success rather than a
         // total failure.
-        let backend = requestedBackend ?? await preferredBackend()
+        let backend = await preferredBackend(requestedBackend)
         var proposedTotal = 0
         var rejectedTotal = 0
         var reasons: [String] = []
@@ -5536,7 +5534,7 @@ enum MeetingSummaryEngine {
         if Task.isCancelled { return failure(.cancelled) }
 
         #if canImport(FoundationModels)
-        let backend = requestedBackend ?? await preferredBackend()
+        let backend = await preferredBackend(requestedBackend)
         do {
             let result = try await respondWithBackend(
                 prompt: prompt,
@@ -5608,7 +5606,7 @@ enum MeetingSummaryEngine {
         if Task.isCancelled { return failure(.cancelled) }
 
         #if canImport(FoundationModels)
-        let backend = requestedBackend ?? await preferredBackend()
+        let backend = await preferredBackend(requestedBackend)
         do {
             let result = try await respondWithBackend(
                 prompt: prepared.prompt,
@@ -5648,23 +5646,27 @@ enum MeetingSummaryEngine {
         #endif
     }
 
-    /// Deterministic success copy. Build 37 always names the engine that
-    /// answered, so a saved summary is never credited to the wrong one, and a
-    /// partial save says it is partial. The coverage disclosure itself is
-    /// stored with the summary text (`StoredMeetingSummary`), where it stays
-    /// after the notice is gone, so it is not repeated here.
+    /// Deterministic success copy. Nil for a complete summary with nothing
+    /// left out — the established "saved" contract the meeting reader and the
+    /// post-transcription queue rely on. A partial save, or one with rejected
+    /// claims, returns a notice that also names the engine that answered, so
+    /// an Apple Intelligence / Qwen comparison is never left guessing. The
+    /// coverage disclosure itself is stored with the summary text
+    /// (`StoredMeetingSummary`), where it stays after the notice is gone.
     static func successNotice(
         coverage: MeetingSummarizer.Coverage,
         rejectedCount: Int,
         noun: String,
         backend: SummaryBackend = .appleIntelligence
-    ) -> String {
-        var parts: [String] = [coverage.isComplete ? "Summary saved" : "Partial summary saved"]
+    ) -> String? {
+        var parts: [String] = []
+        if !coverage.isComplete { parts.append("Partial summary saved") }
         if rejectedCount > 0 {
             let plural = rejectedCount == 1 ? "" : "s"
             let verb = rejectedCount == 1 ? "was" : "were"
             parts.append("\(rejectedCount) proposed \(noun)\(plural) \(verb) left out or could not be verified.")
         }
+        guard !parts.isEmpty else { return nil }
         return parts.joined(separator: " ") + " · \(backend.noticeText)."
     }
 }
@@ -5969,12 +5971,13 @@ extension SummaryEvidence.Kind {
 extension SpeechProbe {
     /// Generates and persists a short summary for one stored meeting, on this
     /// device: Apple Intelligence by default, Qwen3 when the founder chose it
-    /// in Settings (never Private Cloud Compute). Returns a per-call notice —
-    /// why nothing was saved, or which engine saved the text — and never
-    /// writes the shared status line. Never rewrites a manually renamed title;
-    /// after a usable summary is saved it may replace only the untouched
-    /// default date label with an auto-title derived from that summary.
-    /// Discards replies that went stale while the model ran.
+    /// in Settings (never Private Cloud Compute). Returns nil for a clean,
+    /// complete save; otherwise a per-call notice — why nothing was saved, or
+    /// what was left out — naming the engine that answered. Never writes the
+    /// shared status line. Never rewrites a manually renamed title; after a
+    /// usable summary is saved it may replace only the untouched default date
+    /// label with an auto-title derived from that summary. Discards replies
+    /// that went stale while the model ran.
     ///
     /// Build 37:
     /// - `onProgress` receives real checkpoints (`MeetingSummaryProgress`). The
@@ -6015,9 +6018,6 @@ extension SpeechProbe {
         }
         let chunks = MeetingSummarizer.chunks(for: meeting, tokenBudget: tokenBudget)
         guard !chunks.isEmpty else { return "Summarize skipped: the meeting has no transcript text." }
-        // Whether the Key points fallback already exists in storage, so a run
-        // that leaves it unchanged never reports a save.
-        let keyPointsWereStored = meeting.keyPoints != nil
         // Resolve the founder's summary language ONCE for the whole meeting
         // (auto keeps the script heuristic) and thread it through single,
         // chunked map/reduce, and auto-title generation. Source quotes stay in
@@ -6043,43 +6043,52 @@ extension SpeechProbe {
         )
         // A short meeting keeps the single-prompt path; a long one is covered
         // part by part with typed evidence mapping and a bounded merge.
-        let attempt = await MeetingSummaryEngine.summarizeChunked(
+        var attempt = await MeetingSummaryEngine.summarizeChunked(
             title: meeting.title,
             chunks: chunks,
             language: resolvedLanguage,
             backend: backend,
             progress: progress
         )
-        if attempt.issue == .cancelled { return nil }
+        // The manual lease cancels a background run, but that run's model
+        // request can still be stopping when this one starts, and the system
+        // model then answers "busy". One bounded, cancellation-aware grace
+        // retry; nothing else is retried.
+        if manual, attempt.issue == .concurrentRequests, !Task.isCancelled {
+            await progress.report("The model is still finishing a stopped request — retrying once…")
+            try? await Task.sleep(for: .milliseconds(1500))
+            guard !Task.isCancelled else { return nil }
+            progress.completedChunks = 0
+            attempt = await MeetingSummaryEngine.summarizeChunked(
+                title: meeting.title,
+                chunks: chunks,
+                language: resolvedLanguage,
+                backend: backend,
+                progress: progress
+            )
+        }
+        if Task.isCancelled || attempt.issue == .cancelled { return nil }
         progress.completedChunks = min(max(attempt.processedChunkCount, 0), chunks.count)
 
         guard let summary = attempt.summary else {
             // Nothing usable was generated. A stored summary stays exactly as
             // it was, and the grounded fallback is made real: the verbatim Key
             // points exist in storage even if this meeting is never opened.
-            _ = await refreshKeyPoints(for: id)
-            // `didSave` is true only when this run stored the fallback: it was
-            // absent before and is persisted now. A fallback that was already
-            // stored is not reported as a save.
-            let storedFallback = !keyPointsWereStored
-                && meetings.first(where: { $0.id == id })?.keyPoints != nil
-            progress.completedChunks = chunks.count
-            await progress.report(
-                "No generated summary — showing key points instead.",
-                didSave: storedFallback
-            )
+            await refreshKeyPoints(for: id)
+            guard !Task.isCancelled else { return nil }
+            await progress.report("No generated summary — showing key points instead.")
             let message = attempt.issue?.userMessage(for: .meeting)
                 ?? "The on-device model did not return a usable summary, so no generated summary was saved."
             return Self.backendCopy(message, backend: attempt.backend)
                 + " " + MeetingSummaryFallback.noticeSentence
         }
+        await progress.report("Saving the summary…")
         guard !Task.isCancelled else { return nil }
 
         // Stale guard: any edit, rename, or deletion during the await makes
         // the reply unsafe to attach to this meeting.
         guard let current = meetings.first(where: { $0.id == id }),
               MeetingSummarizer.signature(for: current) == snapshot else {
-            progress.completedChunks = chunks.count
             await progress.report("The transcript changed while summarizing — nothing was saved.")
             return "The transcript changed while summarizing, so that summary was discarded."
         }
@@ -6087,7 +6096,6 @@ extension SpeechProbe {
         // A partial result never replaces an existing summary.
         let isPartial = !attempt.coverage.isComplete
         if isPartial, current.displaySummary != nil {
-            progress.completedChunks = chunks.count
             await progress.report("The new summary covers only part of the meeting — the earlier summary was kept.")
             return "The new summary would have covered only part of the meeting, so the earlier summary was kept. "
                 + (attempt.coverage.note ?? "")
@@ -6096,30 +6104,27 @@ extension SpeechProbe {
         // Record guard at the moment of writing: a recording that started
         // while the model ran means the new summary is not saved now.
         guard !recording else {
-            progress.completedChunks = chunks.count
             await progress.report("A recording started while summarizing — the new summary was not saved.")
             return "A recording started while summarizing, so the new summary was not saved. Summarize again after the recording."
         }
 
-        await progress.report("Saving the summary…")
         do {
             try saveSummary(
                 isPartial ? StoredMeetingSummary.partial(attempt.coverage, body: summary) : summary,
                 for: id
             )
         } catch {
-            progress.completedChunks = chunks.count
             await progress.report("The summary could not be saved.")
             return "Could not save the summary on-device: \(error.localizedDescription)"
         }
         // Persisted: the one `didSave` checkpoint of a successful run, emitted
         // directly after the write (complete or partial makes no difference —
-        // both are intentional saves).
-        progress.completedChunks = chunks.count
+        // both are intentional saves). It names the engine, so the provenance
+        // is on record even when the returned notice is nil.
         await progress.report(
             isPartial
-                ? "Partial summary saved — its limitation is shown with the text."
-                : "Summary saved.",
+                ? "Partial summary saved · \(attempt.backend.noticeText)."
+                : "Summary saved · \(attempt.backend.noticeText).",
             didSave: true
         )
 

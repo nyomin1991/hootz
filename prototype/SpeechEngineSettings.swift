@@ -797,6 +797,7 @@ final class SpeechEngineSettings {
         guard selfTestTask == nil, !qwenDownloadInProgress, !qwenVerificationInProgress,
               !qwenRemovalInProgress else { return }
         let engine = selfTestEngine
+        let weights = qwenSelection
         let now = Date()
         selfTestLoadingStartedAt = nil
         selfTestRespondingStartedAt = nil
@@ -804,13 +805,13 @@ final class SpeechEngineSettings {
         recordSelfTestCheckpoint(
             ModelSelfTestCheckpoint.beginning(
                 engine: engine,
-                modelName: engine == .qwen3 ? qwenSelection.rawValue : ModelSelfTestRequest.appleModelName,
+                modelName: engine == .qwen3 ? weights.rawValue : ModelSelfTestRequest.appleModelName,
                 now: now
             )
         )
         selfTestTask = Task { @MainActor in
             defer { self.selfTestTask = nil }
-            await self.runSelfTest(engine: engine)
+            await self.runSelfTest(engine: engine, weights: weights)
         }
     }
 
@@ -818,8 +819,7 @@ final class SpeechEngineSettings {
         selfTestTask?.cancel()
     }
 
-    private func runSelfTest(engine: ModelSelfTestEngine) async {
-        let weights = qwenSelection
+    private func runSelfTest(engine: ModelSelfTestEngine, weights: QwenAskWeights) async {
         do {
             let reply: ModelSelfTestReply
             switch engine {

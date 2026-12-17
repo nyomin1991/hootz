@@ -6927,7 +6927,7 @@ final class SpeechProbe {
         let input = KeyPointInput(meeting)
         let stored = meeting.keyPoints ?? []
         if meeting.keyPoints != nil, completedKeyPoints[id] == input { return stored }
-        guard !recording, activeKeyPointScans[id] != input else { return stored }
+        guard !Task.isCancelled, !recording, activeKeyPointScans[id] != input else { return stored }
         activeKeyPointScans[id] = input
         defer {
             if activeKeyPointScans[id] == input { activeKeyPointScans[id] = nil }
@@ -6939,7 +6939,7 @@ final class SpeechProbe {
             return Self.lexicalKeyPoints(for: meeting)
         }.value
         guard storageReady, let current = store.meetings.first(where: { $0.id == id }) else { return [] }
-        guard !recording, KeyPointInput(current) == input else {
+        guard !Task.isCancelled, !recording, KeyPointInput(current) == input else {
             return current.keyPoints ?? []
         }
         do {

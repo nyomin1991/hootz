@@ -13,6 +13,14 @@ on:
         required: true
         default: "37"
         type: string
+      runner:
+        description: "Avrea M5 Max (uses the $12/mo free credit) or GitHub hosted (free, slower)"
+        type: choice
+        default: avrea-macos-27-16-vcpu
+        options:
+          - avrea-macos-27-16-vcpu
+          - avrea-macos-27-8-vcpu
+          - xcode-27
 
 permissions:
   contents: write
@@ -109,6 +117,7 @@ jobs:
         uses: softprops/action-gh-release@v2
         with:
           tag_name: build-${{ inputs.build_number }}
+          target_commitish: ${{ github.sha }}
           name: Build ${{ inputs.build_number }}
           body: |
             Unsigned HootzGate0 build ${{ inputs.build_number }} (iOS 27.0+, arm64).

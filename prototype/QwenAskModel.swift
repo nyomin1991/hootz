@@ -548,7 +548,7 @@ enum ModelSelfTestCheckpointStore {
     /// so every error here is swallowed.
     static func save(_ checkpoint: ModelSelfTestCheckpoint) {
         let files = FileManager.default
-        let directory = fileURL.deletingLastPathComponent()
+        var directory = fileURL.deletingLastPathComponent()
         do {
             if !files.fileExists(atPath: directory.path) {
                 try files.createDirectory(at: directory, withIntermediateDirectories: true)
