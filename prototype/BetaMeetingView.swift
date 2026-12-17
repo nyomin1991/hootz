@@ -2501,7 +2501,7 @@ private struct SummaryRunTrace: Equatable {
     var lines: [String]
 }
 
-/// The UserDefaults checkpoint payload (Build 37). Persisted so the last
+/// The local checkpoint payload (Build 37). Persisted so the last
 /// summarize run's stage and trace survive a crash; written only from a
 /// live run on the meeting screen. Deliberately excludes everything
 /// private: no transcript text, no meeting or person identifiers, no

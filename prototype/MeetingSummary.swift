@@ -4824,7 +4824,7 @@ enum MeetingSummaryEngine {
                 await done.report("The reply contained no claims; nothing can be saved.")
                 return failure(.emptyReply, answeredBy: result.backend)
             }
-            await progress.report("Reply received — checking every claim against the transcript…")
+            await done.report("Reply received — checking every claim against the transcript…")
             let drafts = generated.claims.map {
                 MeetingSummarizer.SummaryClaimDraft(
                     claim: $0.claim,
