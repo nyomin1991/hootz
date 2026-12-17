@@ -1217,7 +1217,7 @@ struct CheckSummary {
                "the same chunk run stitches its prose into one complete summary")
         expect(bundled.items.map(\.sourceID) == [taskLine.id] && bundled.items.first?.due == "Friday"
             && bundled.events.map(\.sourceID) == [eventLine.id]
-            && bundled.facts.map(\.source.segmentID) == [memoryLine.id],
+            && bundled.facts.compactMap { $0.source?.segmentID } == [memoryLine.id],
                "structured outputs retain source anchors, deduplicate events and drop ungrounded task wording")
         let failedMerge = await MeetingSummaryEngine.summarizeUnifiedChunks(
             meeting: englishMeeting, chunks: analysisChunks, language: .english,
