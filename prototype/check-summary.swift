@@ -1143,7 +1143,7 @@ struct CheckSummary {
         expect(appleMapPrompt.contains("[1] ")
             && appleMapPrompt.contains(englishMeeting.segments[0].text),
                "the Apple map prompt numbers the transcript lines for the model")
-        expect(appleMapPrompt.lowercased().contains("summar")
+        expect(appleMapPrompt.lowercased().contains("short paragraph")
             && !appleMapPrompt.lowercased().contains("select up to four"),
                "the Apple map prompt asks for a summary, not line selection")
         let appleReducePrompt = MeetingSummarizer.appleReducePrompt(
@@ -1152,8 +1152,9 @@ struct CheckSummary {
         expect(appleReducePrompt.contains("Part 1: First part.")
             && appleReducePrompt.contains("Part 2: Second part."),
                "the Apple reduce prompt lists each part's notes")
-        expect(appleReducePrompt.contains("- first line") || appleReducePrompt.lowercased().contains("overview"),
-               "the Apple reduce prompt asks for a combined overview")
+        expect(appleReducePrompt.lowercased().contains("overview")
+            && appleReducePrompt.lowercased().contains("bullet"),
+               "the Apple reduce prompt asks for a combined overview and bullets")
 
         // MARK: Typed evidence map-reduce (Build 35)
 
