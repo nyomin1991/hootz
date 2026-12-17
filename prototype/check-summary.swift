@@ -1138,6 +1138,23 @@ struct CheckSummary {
         expect(SummaryEvidence.draftsFromSelectedLines([1], segments: []).isEmpty,
                "the excerpt selection handles an empty transcript")
 
+        // Build 38: the Apple summary asks the model to *summarise*, not quote.
+        let appleMapPrompt = MeetingSummarizer.appleMapPrompt(segments: englishMeeting.segments, language: .english)
+        expect(appleMapPrompt.contains("[1] ")
+            && appleMapPrompt.contains(englishMeeting.segments[0].text),
+               "the Apple map prompt numbers the transcript lines for the model")
+        expect(appleMapPrompt.lowercased().contains("summar")
+            && !appleMapPrompt.lowercased().contains("select up to four"),
+               "the Apple map prompt asks for a summary, not line selection")
+        let appleReducePrompt = MeetingSummarizer.appleReducePrompt(
+            partials: ["First part.", "Second part."], language: .english
+        )
+        expect(appleReducePrompt.contains("Part 1: First part.")
+            && appleReducePrompt.contains("Part 2: Second part."),
+               "the Apple reduce prompt lists each part's notes")
+        expect(appleReducePrompt.contains("- first line") || appleReducePrompt.lowercased().contains("overview"),
+               "the Apple reduce prompt asks for a combined overview")
+
         // MARK: Typed evidence map-reduce (Build 35)
 
         // Language resolution: auto plus both explicit overrides, single,
