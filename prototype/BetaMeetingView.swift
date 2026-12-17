@@ -1,0 +1,2533 @@
+import SwiftUI
+import UIKit
+
+// Build 19 meeting reader: a meeting is a document, not a dashboard.
+//
+// One stable order for every route: header and its in-meeting search bar,
+// opening passage (Summary or a verbatim Transcript excerpt), People, Actions,
+// then the supplementary sections (Linked notes, Recording history), and the
+// Transcript at the very bottom. The Sections menu jumps within the one
+// scroll. A citation — from Search, Daily Recap, an action, a person, or the
+// direct `focusSegmentID` route — scrolls to the exact segment and leaves the
+// persimmon margin mark on that line for VoiceOver and for the eye, without
+// rearranging the document. Search never calls a model: it matches stored
+// transcript text only, and keeps its own jump mark so a source citation's
+// exact scroll and highlight are preserved.
+//
+// Every controller reference is unchanged: corrections, undo, unclear marks,
+// speaker naming / "This is me" / reset, action-item confirm/dismiss, person
+// suggestions, rename, export, delete, and linked-note creation all still go
+// through the same SpeechProbe API and the same stable segment IDs.
+//
+// Build 37 wires the manual summarize action for durable phone debugging:
+// while the run is active it shows the worker's real chunk counts (X of Y),
+// a real completed/total fraction labeled as chunk completion, the current
+// stage, ticking elapsed time, and a clean cancellation path; beneath the
+// action the summary card carries a timestamped, compact, copyable
+// diagnostic that is mirrored to a UserDefaults checkpoint so the last
+// run's stage and trace survive a crash. The checkpoint holds only
+// worker-controlled progress messages and a sanitized terminal status —
+// never transcript text, identifiers, titles, names, URLs, or raw error
+// strings.
+
+struct BetaMeetingView: View {
+    let meetingID: UUID
+    var focusSegmentID: String? = nil
+    let probe: SpeechProbe
+
+    @Environment(\.dismiss) private var dismiss
+    @Environment(\.dynamicTypeSize) private var dynamicTypeSize
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
+
+    @State private var editing: TranscriptSegment?
+    @State private var draft = ""
+    @State private var newNote: NoteRecord?
+    @State private var rename = false
+    @State private var confirmDelete = false
+    @State private var errorMessage: String?
+    // The model never runs on navigation, only on the explicit action below
+    // or after a transcript commit; until then the excerpt fallback shows.
+    @State private var summarizing = false
+    @State private var summaryNotice: String?
+    // Build 37: the manual summarize run's live worker report (stage message
+    // plus real chunk counts), its cancellable task, and the timestamped
+    // trace that drives the live status component and the local
+    // diagnostic checkpoint. Only this screen's own runs write these; a
+    // checkpoint loaded from storage is shown read-only.
+    @State private var summaryProgress: MeetingSummaryProgress?
+    @State private var summaryRunTask: Task<Void, Never>?
+    @State private var summaryCancelRequested = false
+    @State private var summaryCommitted = false
+    @State private var summaryTrace: SummaryRunTrace?
+    // Same contract for cited action-item suggestions: explicit action only,
+    // per-call notice instead of the shared status line.
+    @State private var proposingItems = false
+    @State private var itemNotice: String?
+    /// Build 23: memory-fact extraction from this meeting. Its outcome is a
+    /// per-call notice (the store's shared status line is never touched).
+    @State private var extractingFacts = false
+    @State private var factsNotice: String?
+    // Speaker naming and person suggestions are explicit actions only; both
+    // report through their own notice instead of the shared status line.
+    @State private var namingSpeaker: Int?
+    @State private var speakerNameDraft = ""
+    @State private var findingPeople = false
+    @State private var peopleNotice: String?
+    // The cited line currently carrying the margin mark. Seeded from the
+    // direct citation route and moved by in-page source taps; it stays on the
+    // selected line until focus changes.
+    @State private var highlightedSegmentID: String?
+    // In-meeting transcript search. This is deliberately separate from the
+    // citation mark above: moving through search results never clears or
+    // relocates a citation the reader arrived with.
+    @State private var searchQuery = ""
+    @State private var searchMatchIndex = -1
+    @State private var searchHighlightedSegmentID: String?
+    @FocusState private var searchFieldFocused: Bool
+    // Re-transcription of a completed job is now an explicit meeting action
+    // (it used to sit on the queue's Ready row). Its outcome is reported here,
+    // where the reader can see the meeting it will never replace.
+    @State private var retranscribeNotice: String?
+    @State private var retranscribeFailed = false
+    // One lazily built, correctly invalidated projection of this meeting's
+    // transcript. Rows, citation lookups and stale checks read this instead of
+    // rebuilding `MeetingRecord.segments` / `timelineRows` per row or tap.
+    @State private var lookupCache = MeetingReadLookupCache()
+
+    /// DEBUG-only profiling hook: `--hootz-profile-skip-meeting-analysis`
+    /// skips the automatic key-point and event `.task` refreshes so a profile
+    /// measures the meeting reader itself. Manual rescans still run.
+    private static let runsAutomaticMeetingAnalysis: Bool = {
+        #if DEBUG
+        return !ProcessInfo.processInfo.arguments
+            .contains("--hootz-profile-skip-meeting-analysis")
+        #else
+        return true
+        #endif
+    }()
+
+    /// Slightly smaller than the title used to be, but still a title style so
+    /// Dynamic Type keeps scaling it.
+    @ScaledMetric(relativeTo: .caption2) private var transcriptStampInset: CGFloat = 52
+
+    /// Anchors for the Sections menu. Each is attached to a section header.
+    private enum Anchor: String {
+        case search = "meeting.section.search"
+        case passage = "meeting.section.passage"
+        case keyPoints = "meeting.section.keypoints"
+        case transcript = "meeting.section.transcript"
+        case actions = "meeting.section.actions"
+        case events = "meeting.section.events"
+        case memories = "meeting.section.memories"
+        case people = "meeting.section.people"
+        case notes = "meeting.section.notes"
+        case history = "meeting.section.history"
+    }
+
+    var body: some View {
+        if let meeting = probe.meetings.first(where: { $0.id == meetingID }) {
+            let evidence = MeetingReadLookupCache.Key(meeting)
+            let lookup = lookupCache.resolved(for: meeting, key: evidence)
+            ScrollViewReader { scroll in
+                List {
+                    documentHeader(for: meeting, scroll: scroll)
+                    passageSection(for: meeting)
+                    keyPointsSection(for: meeting, scroll: scroll)
+                    actionItemsSection(for: meeting, lookup: lookup, scroll: scroll)
+                    meetingSearchSection(for: meeting, lookup: lookup, scroll: scroll)
+                    peopleSection(for: meeting, lookup: lookup, scroll: scroll)
+                    eventsSection(for: meeting, lookup: lookup, scroll: scroll)
+                    memoriesSection(for: meeting, lookup: lookup)
+                    linkedNotesSection(for: meeting)
+                    if let events = meeting.captureGaps, !events.isEmpty {
+                        captureHistory(events)
+                    }
+                    if !meeting.passes.isEmpty {
+                        transcriptSection(for: meeting, lookup: lookup)
+                    }
+                }
+                .listStyle(.plain)
+                .listSectionSpacing(16)
+                .scrollContentBackground(.hidden)
+                .background(PopiStyle.canvas)
+                // Build 25: key points are extractive, so they can be computed
+                // on open. `refreshKeyPoints` is idempotent — it writes only
+                // when the stored bullets differ from the computed result — so
+                // this never churns the library, and a correction that changed
+                // a cited line is healed on the next open instead of leaving a
+                // stale quote behind. The multilingual MiniLM embedder is used
+                // when it is already downloaded; otherwise the deterministic
+                // lexical embedder ranks the same candidates (and nothing is
+                // downloaded from here).
+                .task(id: evidence) {
+                    guard Self.runsAutomaticMeetingAnalysis else { return }
+                    _ = await probe.refreshKeyPoints(for: meetingID)
+                }
+                // M7: deterministic event suggestions are cheap and pure, so
+                // they are re-scanned when the meeting opens or its transcript
+                // revision changes. Idempotent — an unchanged scan writes
+                // nothing, and a founder's confirmation/dismissal survives.
+                .task(id: meeting.transcriptRevision ?? 0) {
+                    guard Self.runsAutomaticMeetingAnalysis else { return }
+                    _ = await probe.refreshCalendarEventSuggestions(for: meetingID)
+                }
+                // Build 37: load the durable last-run summarize diagnostic.
+                // The UserDefaults checkpoint survives crashes and
+                // relaunches; a run on this screen (live or finished)
+                // always outranks whatever was stored, so loading never
+                // clobbers it.
+                .task {
+                    loadPersistedSummaryDiagnostic()
+                }
+                // The inline search bar lives above the sections, but once a
+                // result jumps to the transcript it scrolls away. This compact
+                // pinned row keeps count, previous/next and clear reachable
+                // while a query is active, without moving or clearing a source
+                // citation's exact scroll and mark.
+                .safeAreaInset(edge: .top, spacing: 0) {
+                    meetingSearchInset(for: meeting, lookup: lookup, scroll: scroll)
+                }
+                .scrollDismissesKeyboard(.interactively)
+                // The page heading is the meeting's title; leave the bar for
+                // native Back and the two menus instead of repeating it.
+                .navigationBarTitleDisplayMode(.inline)
+                .toolbar {
+                    ToolbarItem(placement: .primaryAction) {
+                        sectionsMenu(for: meeting, scroll: scroll)
+                    }
+                    ToolbarItem(placement: .primaryAction) {
+                        meetingActionsMenu(for: meeting)
+                    }
+                }
+                .task(id: focusSegmentID) {
+                    guard let focusSegmentID else { return }
+                    highlightedSegmentID = focusSegmentID
+                    scroll.scrollTo(focusSegmentID, anchor: .center)
+                }
+            }
+            .sheet(item: $newNote) { BetaNoteEditor(probe: probe, note: $0) }
+            .sheet(item: $editing) { segment in
+                NavigationStack {
+                    Form {
+                        Section("Transcript text") {
+                            TextEditor(text: $draft).frame(minHeight: 140)
+                        }
+                    }
+                    .navigationTitle("Correct transcript")
+                    .navigationBarTitleDisplayMode(.inline)
+                    .toolbar {
+                        ToolbarItem(placement: .cancellationAction) { Button("Cancel") { editing = nil } }
+                        ToolbarItem(placement: .confirmationAction) {
+                            Button("Save") {
+                                perform {
+                                    try probe.correctSegment(meetingID: meetingID, segmentID: segment.id, text: draft)
+                                    editing = nil
+                                }
+                            }
+                            .disabled(draft.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
+                        }
+                    }
+                    .alert("Could not save correction", isPresented: showingError) {
+                        Button("OK", role: .cancel) { errorMessage = nil }
+                    } message: { Text(errorMessage ?? "") }
+                }
+            }
+            .alert("Rename meeting", isPresented: $rename) {
+                TextField("Title", text: $draft)
+                Button("Save") { perform { try probe.renameMeeting(meetingID, title: draft) } }
+                Button("Cancel", role: .cancel) {}
+            }
+            .alert("Name this speaker", isPresented: Binding(
+                get: { namingSpeaker != nil },
+                set: { if !$0 { namingSpeaker = nil } }
+            )) {
+                TextField("Name", text: $speakerNameDraft)
+                Button("Save") {
+                    guard let ordinal = namingSpeaker else { return }
+                    let name = speakerNameDraft
+                    namingSpeaker = nil
+                    perform { try probe.setSpeakerName(meetingID: meetingID, ordinal: ordinal, name: name) }
+                }
+                Button("Cancel", role: .cancel) { namingSpeaker = nil }
+            } message: {
+                Text("This only labels the speaker. The transcript text is unchanged, and a blank name resets the label.")
+            }
+            .alert("Delete this meeting?", isPresented: $confirmDelete) {
+                Button("Delete", role: .destructive) {
+                    perform { try probe.deleteMeeting(meetingID); dismiss() }
+                }
+                Button("Cancel", role: .cancel) {}
+            } message: { Text("This removes the local transcript and its links from Hootz.") }
+            .alert("Could not update meeting", isPresented: Binding(
+                get: { editing == nil && errorMessage != nil },
+                set: { if !$0 { errorMessage = nil } }
+            )) {
+                Button("OK", role: .cancel) { errorMessage = nil }
+            } message: { Text(errorMessage ?? "") }
+        } else {
+            ContentUnavailableView("Meeting unavailable", systemImage: "doc")
+        }
+    }
+
+    // MARK: - Header
+
+    private func documentHeader(for meeting: MeetingRecord, scroll: ScrollViewProxy) -> some View {
+        Section {
+            VStack(alignment: .leading, spacing: 8) {
+                Text(meeting.title)
+                    .font(.title2.weight(.semibold))
+                    .foregroundStyle(PopiStyle.ink)
+                    .textSelection(.enabled)
+                Text(Self.documentDate(meeting.createdAt))
+                    .font(.footnote.monospacedDigit())
+                    .foregroundStyle(PopiStyle.secondaryInk)
+                if let events = meeting.captureGaps, !events.isEmpty {
+                    Button {
+                        jump(to: .history, with: scroll)
+                    } label: {
+                        Label("Recording has gaps · View history", systemImage: "exclamationmark.triangle")
+                            .font(.footnote)
+                    }
+                    .foregroundStyle(PopiStyle.jade)
+                    .buttonStyle(.borderless)
+                }
+                if let retranscribeNotice {
+                    Label(
+                        retranscribeNotice,
+                        systemImage: retranscribeFailed
+                            ? "exclamationmark.triangle"
+                            : "checkmark.circle"
+                    )
+                    .font(.footnote)
+                    .foregroundStyle(retranscribeFailed ? Color.red : PopiStyle.secondaryInk)
+                    .fixedSize(horizontal: false, vertical: true)
+                }
+            }
+            .padding(.top, 8)
+            .padding(.bottom, 4)
+            .listRowSeparator(.hidden)
+            .listRowBackground(PopiStyle.canvas)
+        }
+    }
+
+    private static func documentDate(_ date: Date) -> String {
+        let day = date.formatted(.dateTime.weekday(.wide).day().month(.wide))
+        let time = date.formatted(date: .omitted, time: .shortened)
+        return "\(day) · \(time)"
+    }
+
+    // MARK: - Sections menu
+
+    private func sectionsMenu(for meeting: MeetingRecord, scroll: ScrollViewProxy) -> some View {
+        Menu {
+            Button("Search", systemImage: "magnifyingglass") { jump(to: .search, with: scroll) }
+            Button(
+                meeting.displaySummary == nil ? "Transcript excerpt" : "Summary",
+                systemImage: "text.quote"
+            ) {
+                jump(to: .passage, with: scroll)
+            }
+            Button("Key points", systemImage: "list.bullet.rectangle") {
+                jump(to: .keyPoints, with: scroll)
+            }
+            Button("People", systemImage: "person.2") { jump(to: .people, with: scroll) }
+            Button("Actions", systemImage: "checklist") { jump(to: .actions, with: scroll) }
+            Button("Events", systemImage: "calendar.badge.plus") { jump(to: .events, with: scroll) }
+            Button("Linked notes", systemImage: "link") { jump(to: .notes, with: scroll) }
+            if let events = meeting.captureGaps, !events.isEmpty {
+                Button("Recording history", systemImage: "clock.arrow.circlepath") {
+                    jump(to: .history, with: scroll)
+                }
+            }
+            if !meeting.passes.isEmpty {
+                Button("Transcript", systemImage: "text.alignleft") { jump(to: .transcript, with: scroll) }
+            }
+        } label: {
+            HStack(spacing: 3) {
+                Text("Sections")
+                Image(systemName: "chevron.down")
+                    .font(.caption2.weight(.semibold))
+            }
+            .font(.subheadline)
+        }
+        .accessibilityLabel("Sections")
+        .accessibilityHint("Jump to part of this meeting")
+    }
+
+    // MARK: - Meeting actions
+
+    /// The meeting-level menu. Re-transcription of this meeting's completed
+    /// job lives here now (the queue's Ready row no longer carries it), gated
+    /// exactly as before by `hasAudioForRetranscription`. The action queues a
+    /// separate job over the same audio: it never edits or replaces this
+    /// meeting's transcript, and an idempotent replay is reported honestly.
+    private func meetingActionsMenu(for meeting: MeetingRecord) -> some View {
+        Menu {
+            Button("Rename", systemImage: "pencil") {
+                draft = meeting.title
+                rename = true
+            }
+            ShareLink(item: MeetingMarkdown(meeting: meeting), preview: SharePreview(meeting.title)) {
+                Label("Export Markdown", systemImage: "square.and.arrow.up")
+            }
+            retranscriptionMenu(for: meeting)
+            Button("Delete meeting", systemImage: "trash", role: .destructive) {
+                confirmDelete = true
+            }
+        } label: {
+            Label("Meeting actions", systemImage: "ellipsis.circle")
+        }
+    }
+
+    /// The one audio-gated re-transcription control, reused by Meeting actions
+    /// and by the People section when this recording stored no speaker turns.
+    /// It appears only while the completed job's audio is still retained; a
+    /// replay is reported honestly and this meeting's transcript is unchanged.
+    @ViewBuilder
+    private func retranscriptionMenu(for meeting: MeetingRecord) -> some View {
+        if let job = completedJob(for: meeting),
+           probe.hasAudioForRetranscription(job.id) {
+            Menu {
+                ForEach(SpeechEngineKind.allCases) { engine in
+                    Button {
+                        retranscribe(job, with: engine)
+                    } label: {
+                        Text(
+                            engine == job.engine
+                                ? "\(engine.displayName) (current)"
+                                : engine.displayName
+                        )
+                    }
+                }
+            } label: {
+                Label("Re-transcribe with…", systemImage: "arrow.triangle.2.circlepath.circle")
+            }
+        }
+    }
+
+    /// The newest completed job whose result is this exact meeting. Older
+    /// meetings (or meetings with no durable job) simply do not show the
+    /// re-transcribe action.
+    private func completedJob(for meeting: MeetingRecord) -> TranscriptionJob? {
+        probe.transcriptionJobs
+            .filter { $0.state == .completed && $0.resultMeetingID == meeting.id }
+            .max { $0.updatedAt < $1.updatedAt }
+    }
+
+    /// Same UI-only contract as the queue row: queue a NEW transcription of
+    /// the same audio with `engine`, leave this transcript untouched, and
+    /// report the outcome in the header. A thrown error is the service's own
+    /// explicit message.
+    private func retranscribe(_ job: TranscriptionJob, with engine: SpeechEngineKind) {
+        let engineName = engine.displayName
+        do {
+            guard let newJob = try probe.retranscribeJob(job.id, engine: engine) else {
+                retranscribeNotice = nil
+                return
+            }
+            switch newJob.state {
+            case .completed:
+                retranscribeNotice = "This audio was already re-transcribed with \(engineName) — nothing new was queued."
+            case .failed:
+                retranscribeNotice = "A \(engineName) re-transcription of this audio already exists but needs attention; retry or delete it in the queue."
+            case .cancelled:
+                // Cancelled jobs are not listed in the queue, so nothing here
+                // tells the reader to go retry one there.
+                retranscribeNotice = "An earlier \(engineName) re-transcription of this audio was cancelled; nothing new was queued."
+            case .queued, .claimed, .awaitingRetry:
+                retranscribeNotice = "A \(engineName) re-transcription of this same audio is already "
+                    + (newJob.state == .claimed ? "running. " : "queued. ")
+                    + "When it finishes it appears as a separate meeting; this transcript is unchanged."
+            }
+            retranscribeFailed = false
+        } catch {
+            retranscribeNotice = error.localizedDescription
+            retranscribeFailed = true
+        }
+    }
+
+    private func jump(to anchor: Anchor, with scroll: ScrollViewProxy) {
+        if reduceMotion {
+            scroll.scrollTo(anchor.rawValue, anchor: .top)
+        } else {
+            withAnimation(.easeOut(duration: 0.2)) {
+                scroll.scrollTo(anchor.rawValue, anchor: .top)
+            }
+        }
+    }
+
+    /// Reveals an in-page citation: jump, move the margin mark, keep the row
+    /// id as the stable anchor. No nearest-timestamp substitution.
+    private func reveal(_ segmentID: String, with scroll: ScrollViewProxy) {
+        highlightedSegmentID = segmentID
+        if reduceMotion {
+            scroll.scrollTo(segmentID, anchor: .center)
+        } else {
+            withAnimation { scroll.scrollTo(segmentID, anchor: .center) }
+        }
+    }
+
+    // MARK: - In-meeting search
+
+    /// Literal, case-insensitive search over stored transcript text only. It
+    /// understands mixed English/Mandarin input because it never tokenizes or
+    /// translates: it looks for the typed substring in each line. Width and
+    /// diacritic folding additionally let full-width and accented spellings
+    /// match. No model, index, network, or rewrite is involved.
+    private func searchMatches(
+        for meeting: MeetingRecord,
+        lookup: MeetingReadLookup
+    ) -> [TranscriptTimelineRow] {
+        let query = searchQuery.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !query.isEmpty else { return [] }
+        return lookup.timelineRows.filter { row in
+            row.segment.text.range(
+                of: query,
+                options: [.caseInsensitive, .diacriticInsensitive, .widthInsensitive]
+            ) != nil
+        }
+    }
+
+    private func meetingSearchSection(
+        for meeting: MeetingRecord,
+        lookup: MeetingReadLookup,
+        scroll: ScrollViewProxy
+    ) -> some View {
+        let matches = searchMatches(for: meeting, lookup: lookup)
+        let queryIsEmpty = searchQuery.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+        return Section {
+            VStack(alignment: .leading, spacing: 6) {
+                HStack(spacing: 8) {
+                    Image(systemName: "magnifyingglass")
+                        .font(.footnote)
+                        .foregroundStyle(PopiStyle.secondaryInk)
+                        .accessibilityHidden(true)
+                    TextField("Search transcript", text: $searchQuery)
+                        .textFieldStyle(.plain)
+                        .font(.callout)
+                        .focused($searchFieldFocused)
+                        .textInputAutocapitalization(.never)
+                        .autocorrectionDisabled()
+                        .submitLabel(.search)
+                        .onSubmit {
+                            advanceSearchMatch(by: 1, matches: matches, scroll: scroll)
+                        }
+                        .accessibilityLabel("Search this meeting's transcript")
+                    if !queryIsEmpty {
+                        Button {
+                            clearSearch()
+                        } label: {
+                            Image(systemName: "xmark.circle.fill")
+                                .font(.footnote)
+                                .frame(width: 44, height: 44)
+                                .contentShape(Rectangle())
+                        }
+                        .buttonStyle(.borderless)
+                        .foregroundStyle(PopiStyle.secondaryInk)
+                        .accessibilityLabel("Clear search")
+                    }
+                }
+                .padding(.leading, 12)
+                .padding(.trailing, queryIsEmpty ? 12 : 0)
+                .frame(minHeight: 44)
+                .background(PopiStyle.canvas, in: RoundedRectangle(cornerRadius: 10, style: .continuous))
+                .overlay(
+                    RoundedRectangle(cornerRadius: 10, style: .continuous)
+                        .strokeBorder(PopiStyle.rule, lineWidth: 1)
+                )
+
+                HStack(spacing: 4) {
+                    Text(searchStatusText(matchCount: matches.count, queryIsEmpty: queryIsEmpty))
+                        .font(.caption)
+                        .foregroundStyle(PopiStyle.secondaryInk)
+                        .fixedSize(horizontal: false, vertical: true)
+                    Spacer(minLength: 8)
+                    Button {
+                        advanceSearchMatch(by: -1, matches: matches, scroll: scroll)
+                    } label: {
+                        Image(systemName: "chevron.up")
+                            .font(.footnote.weight(.semibold))
+                            .frame(width: 44, height: 44)
+                            .contentShape(Rectangle())
+                    }
+                    .buttonStyle(.borderless)
+                    .foregroundStyle(matches.isEmpty ? PopiStyle.secondaryInk.opacity(0.4) : PopiStyle.jade)
+                    .disabled(matches.isEmpty)
+                    .accessibilityLabel("Previous transcript match")
+                    Button {
+                        advanceSearchMatch(by: 1, matches: matches, scroll: scroll)
+                    } label: {
+                        Image(systemName: "chevron.down")
+                            .font(.footnote.weight(.semibold))
+                            .frame(width: 44, height: 44)
+                            .contentShape(Rectangle())
+                    }
+                    .buttonStyle(.borderless)
+                    .foregroundStyle(matches.isEmpty ? PopiStyle.secondaryInk.opacity(0.4) : PopiStyle.jade)
+                    .disabled(matches.isEmpty)
+                    .accessibilityLabel("Next transcript match")
+                }
+            }
+            .listRowBackground(PopiStyle.canvas)
+            .onChange(of: searchQuery) { _, _ in
+                // A new query starts a new result set; the highlight is cleared
+                // without touching the citation mark the route arrived with.
+                searchMatchIndex = -1
+                searchHighlightedSegmentID = nil
+            }
+        } header: {
+            sectionHeader("Search transcript", anchor: .search)
+        }
+    }
+
+    /// Pinned, compact search navigation shown only while a query is active.
+    /// It repeats the count and previous/next/clear controls so the reader can
+    /// keep moving through exact matching lines after the inline field has
+    /// scrolled away. It never changes `highlightedSegmentID`, so the citation
+    /// the route arrived with keeps its exact position and persimmon mark.
+    @ViewBuilder
+    private func meetingSearchInset(
+        for meeting: MeetingRecord,
+        lookup: MeetingReadLookup,
+        scroll: ScrollViewProxy
+    ) -> some View {
+        let queryIsEmpty = searchQuery.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+        if !queryIsEmpty {
+            let matches = searchMatches(for: meeting, lookup: lookup)
+            HStack(spacing: 4) {
+                Image(systemName: "magnifyingglass")
+                    .font(.caption)
+                    .foregroundStyle(PopiStyle.secondaryInk)
+                    .accessibilityHidden(true)
+                Text(searchStatusText(matchCount: matches.count, queryIsEmpty: false))
+                    .font(.caption.weight(.semibold))
+                    .foregroundStyle(PopiStyle.secondaryInk)
+                    .lineLimit(1)
+                    .minimumScaleFactor(0.8)
+                    .accessibilityLabel(
+                        "Search results: \(searchStatusText(matchCount: matches.count, queryIsEmpty: false))"
+                    )
+                Spacer(minLength: 8)
+                Button {
+                    advanceSearchMatch(by: -1, matches: matches, scroll: scroll)
+                } label: {
+                    Image(systemName: "chevron.up")
+                        .font(.footnote.weight(.semibold))
+                        .frame(width: 44, height: 44)
+                        .contentShape(Rectangle())
+                }
+                .buttonStyle(.borderless)
+                .foregroundStyle(matches.isEmpty ? PopiStyle.secondaryInk.opacity(0.4) : PopiStyle.jade)
+                .disabled(matches.isEmpty)
+                .accessibilityLabel("Previous transcript match")
+                Button {
+                    advanceSearchMatch(by: 1, matches: matches, scroll: scroll)
+                } label: {
+                    Image(systemName: "chevron.down")
+                        .font(.footnote.weight(.semibold))
+                        .frame(width: 44, height: 44)
+                        .contentShape(Rectangle())
+                }
+                .buttonStyle(.borderless)
+                .foregroundStyle(matches.isEmpty ? PopiStyle.secondaryInk.opacity(0.4) : PopiStyle.jade)
+                .disabled(matches.isEmpty)
+                .accessibilityLabel("Next transcript match")
+                Button {
+                    clearSearch()
+                } label: {
+                    Image(systemName: "xmark.circle.fill")
+                        .font(.footnote)
+                        .frame(width: 44, height: 44)
+                        .contentShape(Rectangle())
+                }
+                .buttonStyle(.borderless)
+                .foregroundStyle(PopiStyle.secondaryInk)
+                .accessibilityLabel("Clear transcript search")
+            }
+            .padding(.leading, 16)
+            .padding(.trailing, 8)
+            .frame(maxWidth: .infinity, minHeight: 44, alignment: .leading)
+            .background(PopiStyle.canvas)
+            .overlay(alignment: .bottom) {
+                Rectangle()
+                    .fill(PopiStyle.rule)
+                    .frame(height: 0.5)
+                    .accessibilityHidden(true)
+            }
+        }
+    }
+
+    private func searchStatusText(matchCount: Int, queryIsEmpty: Bool) -> String {
+        if queryIsEmpty { return "Search this meeting's lines." }
+        if matchCount == 0 { return "No matches." }
+        let noun = matchCount == 1 ? "match" : "matches"
+        if searchMatchIndex >= 0, searchMatchIndex < matchCount {
+            return "\(searchMatchIndex + 1) of \(matchCount) \(noun)."
+        }
+        return "\(matchCount) \(noun)."
+    }
+
+    /// Next/previous wrap through the exact matching rows in transcript order.
+    /// Only `searchHighlightedSegmentID` moves; a citation's persimmon mark
+    /// and `highlightedSegmentID` stay exactly where the source route put them.
+    private func advanceSearchMatch(
+        by delta: Int,
+        matches: [TranscriptTimelineRow],
+        scroll: ScrollViewProxy
+    ) {
+        // Next/previous/submit always put the keyboard away so the jumped-to
+        // line and its exact citation are fully visible.
+        searchFieldFocused = false
+        guard !matches.isEmpty else { return }
+        let next: Int
+        if searchMatchIndex < 0 {
+            next = delta >= 0 ? 0 : matches.count - 1
+        } else {
+            next = (searchMatchIndex + delta + matches.count) % matches.count
+        }
+        searchMatchIndex = next
+        let segmentID = matches[next].id
+        searchHighlightedSegmentID = segmentID
+        if reduceMotion {
+            scroll.scrollTo(segmentID, anchor: .center)
+        } else {
+            withAnimation { scroll.scrollTo(segmentID, anchor: .center) }
+        }
+    }
+
+    private func clearSearch() {
+        searchFieldFocused = false
+        searchQuery = ""
+        searchMatchIndex = -1
+        searchHighlightedSegmentID = nil
+    }
+
+    // MARK: - Opening passage
+
+    /// A stored summary is labeled Summary; the fallback is the verbatim
+    /// Transcript excerpt built from the existing lines. The generate action
+    /// and its per-call notice are unchanged, and opening the document never
+    /// runs the model. Build 37: while the generate action runs, its live
+    /// chunk status sits directly beneath it, and the durable summarize
+    /// diagnostic card stays beneath that (easy to find, never moved).
+    private func passageSection(for meeting: MeetingRecord) -> some View {
+        Section {
+            Group {
+                if let summary = meeting.displaySummary {
+                    Text(summary)
+                        .font(.body)
+                        .foregroundStyle(PopiStyle.ink)
+                        .textSelection(.enabled)
+                    Text("Verify against the transcript.")
+                        .font(.footnote)
+                        .foregroundStyle(PopiStyle.secondaryInk)
+                } else if meeting.excerptLines.isEmpty {
+                    Text("No transcript text was saved, so there is nothing to summarize.")
+                        .font(.body)
+                        .foregroundStyle(PopiStyle.secondaryInk)
+                } else {
+                    VStack(alignment: .leading, spacing: 8) {
+                        ForEach(Array(meeting.excerptLines.enumerated()), id: \.offset) { _, line in
+                            Text("“\(line)”")
+                                .font(.body)
+                                .foregroundStyle(PopiStyle.ink)
+                                .lineLimit(3)
+                        }
+                    }
+                    .textSelection(.enabled)
+                }
+                if meeting.hasTranscriptText {
+                    Button {
+                        generateSummary()
+                    } label: {
+                        Label(
+                            summarizing
+                                ? "Summarizing…"
+                                : (meeting.displaySummary == nil ? "Summarize meeting" : "Regenerate summary"),
+                            systemImage: "sparkles"
+                        )
+                        .font(.subheadline)
+                    }
+                    .foregroundStyle(PopiStyle.jade)
+                    .buttonStyle(.borderless)
+                    .disabled(summarizing || probe.recording)
+                }
+                if summarizing {
+                    summaryRunActiveStatus
+                }
+                if let summaryNotice {
+                    Text(summaryNotice)
+                        .font(.footnote)
+                        .foregroundStyle(PopiStyle.secondaryInk)
+                }
+                if let summaryTrace {
+                    summaryDiagnosticCard(summaryTrace)
+                }
+            }
+            .listRowBackground(PopiStyle.canvas)
+        } header: {
+            sectionHeader(
+                meeting.displaySummary == nil ? "Transcript excerpt" : "Summary",
+                anchor: .passage
+            )
+        }
+    }
+
+    private func generateSummary() {
+        // Safe re-entry: `summarizing` guards this screen, and the
+        // process-wide gate guards every instance of it. A run keeps going
+        // after its screen is popped (the model's work is never discarded),
+        // so a fresh screen must not start a second concurrent pass over
+        // the same store, and rapid taps can never queue two runs.
+        guard !summarizing else { return }
+        if ManualSummaryRunGate.isRunning {
+            summaryNotice = "A summarize run from another screen is still in progress."
+            return
+        }
+        summaryNotice = nil
+        summaryProgress = nil
+        summaryCancelRequested = false
+        summaryCommitted = false
+        let start = Date()
+        summaryTrace = SummaryRunTrace(
+            startedAt: start,
+            updatedAt: start,
+            status: .running,
+            origin: .thisScreen,
+            droppedLineCount: 0,
+            lines: [
+                Self.traceLine(at: start, message: "manual summarize started", completedChunks: nil, totalChunks: nil)
+            ]
+        )
+        persistSummaryCheckpoint()
+        ManualSummaryRunGate.isRunning = true
+        summarizing = true
+        summaryRunTask = Task { @MainActor in
+            defer {
+                summarizing = false
+                summaryRunTask = nil
+                summaryCancelRequested = false
+                ManualSummaryRunGate.isRunning = false
+            }
+            // The progress callback reports a real storage commit separately
+            // from the human-readable notice.
+            let notice = await probe.summarizeMeeting(meetingID, onProgress: { progress in
+                recordSummaryProgress(progress)
+            })
+            let wasCancelled = Task.isCancelled
+            let end = Date()
+            let status: SummaryRunTrace.Status
+            if summaryCommitted {
+                status = notice == nil ? .saved : .savedWithNotice
+            } else if wasCancelled {
+                status = .cancelled
+            } else {
+                status = .fallback
+            }
+            if var trace = summaryTrace, trace.status == .running {
+                trace.updatedAt = end
+                trace.status = status
+                trace.lines.append(
+                    Self.traceLine(
+                        at: end,
+                        message: "ended: \(Self.terminalTraceWord(status))",
+                        completedChunks: nil,
+                        totalChunks: nil
+                    )
+                )
+                summaryTrace = trace
+            }
+            // The durable checkpoint receives only the sanitized terminal
+            // status; the notice itself (which may carry raw error copy) is
+            // shown on this card for this session and is never persisted.
+            persistSummaryCheckpoint()
+            if status == .cancelled, notice == nil {
+                summaryNotice = "Summarize cancelled."
+            } else {
+                summaryNotice = notice
+            }
+        }
+    }
+
+    // MARK: - Summary run status & diagnostic (Build 37)
+
+    /// One controlled worker progress report, delivered on the main actor by
+    /// the worker's callback contract. Updates the live status and appends
+    /// one timestamped, compact line to the run's trace, mirroring the trace
+    /// to the durable checkpoint. The worker message is recorded after
+    /// whitespace collapse and a length cap — nothing else is ever mixed in.
+    private func recordSummaryProgress(_ progress: MeetingSummaryProgress) {
+        if progress.didSave { summaryCommitted = true }
+        summaryProgress = progress
+        guard var trace = summaryTrace, trace.status == .running else { return }
+        let now = Date()
+        let line = Self.traceLine(
+            at: now,
+            message: progress.message,
+            completedChunks: progress.completedChunks,
+            totalChunks: progress.totalChunks
+        )
+        trace.updatedAt = now
+        trace.lines.append(line)
+        if trace.lines.count > Self.maxTraceLines {
+            let dropped = trace.lines.count - Self.maxTraceLines
+            trace.lines.removeFirst(dropped)
+            trace.droppedLineCount += dropped
+        }
+        summaryTrace = trace
+        persistSummaryCheckpoint()
+    }
+
+    /// Mirrors this screen's current run to an atomically replaced local file. A
+    /// loaded checkpoint is never re-persisted. The payload is limited to
+    /// timestamps, chunk counts, worker-controlled messages, and a
+    /// sanitized terminal status — never transcript text, identifiers,
+    /// titles, names, URLs, or raw error strings.
+    private func persistSummaryCheckpoint() {
+        guard let trace = summaryTrace, trace.origin == .thisScreen else { return }
+        let checkpoint = SummaryDiagnosticCheckpoint(
+            startedAt: trace.startedAt,
+            updatedAt: trace.updatedAt,
+            terminalStatus: Self.terminalStatusString(for: trace.status),
+            droppedLineCount: trace.droppedLineCount,
+            lines: trace.lines
+        )
+        guard let url = Self.summaryCheckpointURL,
+              let data = try? JSONEncoder().encode(checkpoint) else { return }
+        try? data.write(to: url, options: [.atomic, .completeFileProtectionUntilFirstUserAuthentication])
+    }
+
+    /// Loads the last run's durable checkpoint. A run on this screen (live
+    /// or finished) always outranks stored state, so loading never clobbers
+    /// it. A checkpoint with no terminal status recorded means the run never
+    /// finished writing an outcome: if a manual run is still in flight in
+    /// this process it is simply running; otherwise the app quit or crashed
+    /// during it, which the card reports as interrupted.
+    private func loadPersistedSummaryDiagnostic() {
+        guard !summarizing, summaryTrace?.origin != .thisScreen else { return }
+        guard let url = Self.summaryCheckpointURL,
+              let data = try? Data(contentsOf: url),
+              let checkpoint = try? JSONDecoder().decode(SummaryDiagnosticCheckpoint.self, from: data)
+        else { return }
+        let status: SummaryRunTrace.Status
+        switch checkpoint.terminalStatus ?? "" {
+        case "saved":
+            status = .saved
+        case "saved-notice":
+            status = .savedWithNotice
+        case "fallback":
+            status = .fallback
+        case "cancelled":
+            status = .cancelled
+        case "":
+            status = ManualSummaryRunGate.isRunning ? .running : .interrupted
+        default:
+            // A status word this build does not know is reported generically;
+            // it is never echoed back raw.
+            status = .ended
+        }
+        summaryTrace = SummaryRunTrace(
+            startedAt: checkpoint.startedAt,
+            updatedAt: checkpoint.updatedAt,
+            status: status,
+            origin: .deviceCheckpoint,
+            droppedLineCount: checkpoint.droppedLineCount,
+            lines: checkpoint.lines
+        )
+    }
+
+    /// The live status of the manual summarize run: the worker's current
+    /// stage, ticking elapsed time, actual chunk counts X of Y, and a real
+    /// completed/total fraction explicitly labeled as chunk completion —
+    /// during stages such as saving, every chunk can be complete while work
+    /// continues, so the label never lets the fraction pose as overall
+    /// progress. Cancellation is one clean request: the run stops at the
+    /// worker's next checkpoint and nothing is saved from an unfinished pass.
+    private var summaryRunActiveStatus: some View {
+        VStack(alignment: .leading, spacing: 8) {
+            VStack(alignment: .leading, spacing: 6) {
+                HStack(alignment: .firstTextBaseline) {
+                    Text(summaryStageText)
+                        .font(.subheadline.weight(.semibold))
+                        .foregroundStyle(PopiStyle.jade)
+                        .fixedSize(horizontal: false, vertical: true)
+                    Spacer(minLength: 8)
+                    TimelineView(.periodic(from: .now, by: 1)) { context in
+                        Text(Self.elapsedText(from: summaryTrace?.startedAt, now: context.date))
+                            .font(.caption.monospacedDigit())
+                            .foregroundStyle(PopiStyle.secondaryInk)
+                    }
+                }
+                ProgressView(value: chunkCompletionFraction)
+                    .tint(PopiStyle.jade)
+                Text(chunkCompletionText)
+                    .font(.caption.monospacedDigit())
+                    .foregroundStyle(PopiStyle.secondaryInk)
+                    .fixedSize(horizontal: false, vertical: true)
+            }
+            .accessibilityElement(children: .combine)
+            .accessibilityLabel("Summarizing this meeting")
+            Button(role: .destructive) {
+                summaryCancelRequested = true
+                summaryRunTask?.cancel()
+            } label: {
+                Label(
+                    summaryCancelRequested ? "Cancelling…" : "Cancel",
+                    systemImage: "stop.circle"
+                )
+                .font(.subheadline)
+            }
+            .buttonStyle(.borderless)
+            .disabled(summaryCancelRequested)
+            .accessibilityLabel("Cancel summarizing")
+            .accessibilityHint("Stops the run at the worker's next checkpoint. An unfinished run saves nothing.")
+        }
+    }
+
+    /// The worker's current stage message, or "Summarizing…" until the first
+    /// report arrives (or if a report carries no message).
+    private var summaryStageText: String {
+        let message = summaryProgress.map { Self.sanitizedWorkerMessage($0.message) } ?? ""
+        return message.isEmpty ? "Summarizing…" : message
+    }
+
+    /// The real completed/total chunk fraction, clamped to 0…1. Zero until
+    /// the worker reports a chunk plan — a pre-chunk stage is honestly
+    /// empty, never guessed.
+    private var chunkCompletionFraction: Double {
+        guard let progress = summaryProgress, progress.totalChunks > 0 else { return 0 }
+        let fraction = Double(progress.completedChunks) / Double(progress.totalChunks)
+        return min(1, max(0, fraction))
+    }
+
+    /// The line under the progress bar: the actual counts and the percent,
+    /// labeled as chunk completion so a full bar during a saving stage reads
+    /// as "chunks done", never as "run done".
+    private var chunkCompletionText: String {
+        guard let progress = summaryProgress, progress.totalChunks > 0 else {
+            return "Chunks not counted yet · chunk completion 0%"
+        }
+        let percent = Int((chunkCompletionFraction * 100).rounded(.down))
+        return "\(progress.completedChunks) of \(progress.totalChunks) chunks · chunk completion \(percent)%"
+    }
+
+    /// The durable phone-debug card, sitting directly on the meeting summary
+    /// card beneath the summarize action so it is always easy to find. It is
+    /// live while a run is going and — through the local checkpoint —
+    /// still present after a crash or relaunch, showing the last run's
+    /// stage, timestamps, and sanitized terminal status, which distinguishes
+    /// a saved run from a fallback that left the excerpt in place. The copy
+    /// control exports exactly what is shown; the trace itself is also
+    /// long-press-selectable.
+    private func summaryDiagnosticCard(_ trace: SummaryRunTrace) -> some View {
+        VStack(alignment: .leading, spacing: 4) {
+            HStack(alignment: .center, spacing: 8) {
+                Label("Summarize diagnostic", systemImage: "stethoscope")
+                    .font(.caption.weight(.semibold))
+                    .foregroundStyle(PopiStyle.secondaryInk)
+                Spacer(minLength: 8)
+                Button {
+                    UIPasteboard.general.string = Self.diagnosticPlainText(trace)
+                } label: {
+                    Image(systemName: "doc.on.doc")
+                        .font(.footnote)
+                        .frame(width: 44, height: 44)
+                        .contentShape(Rectangle())
+                }
+                .buttonStyle(.borderless)
+                .foregroundStyle(PopiStyle.jade)
+                .accessibilityLabel("Copy summarize diagnostic")
+            }
+            VStack(alignment: .leading, spacing: 3) {
+                Text(Self.diagnosticStatusLine(trace))
+                    .font(.caption2.monospacedDigit().weight(.semibold))
+                    .foregroundStyle(Self.diagnosticStatusColor(trace.status))
+                if trace.origin == .deviceCheckpoint {
+                    Text(
+                        "Last manual summarize run on this device. It deliberately stores no meeting identity, so it may be from another meeting."
+                    )
+                    .font(.caption2)
+                    .foregroundStyle(PopiStyle.secondaryInk)
+                    .fixedSize(horizontal: false, vertical: true)
+                }
+                if trace.status == .interrupted {
+                    Text("This run recorded no outcome — the app quit or crashed while it was running.")
+                        .font(.caption2)
+                        .foregroundStyle(Color.red)
+                        .fixedSize(horizontal: false, vertical: true)
+                }
+                DisclosureGroup("Checkpoint details") {
+                    if trace.droppedLineCount > 0 {
+                        Text("\(trace.droppedLineCount) earlier entries trimmed")
+                            .font(.caption2)
+                            .foregroundStyle(PopiStyle.secondaryInk)
+                    }
+                    Text(trace.lines.joined(separator: "\n"))
+                        .font(.caption2.monospaced())
+                        .foregroundStyle(PopiStyle.secondaryInk)
+                        .textSelection(.enabled)
+                        .fixedSize(horizontal: false, vertical: true)
+                }
+            }
+            .accessibilityElement(children: .combine)
+            .accessibilityLabel("Summarize diagnostic, \(Self.statusText(trace.status))")
+        }
+    }
+
+    // Trace and checkpoint formatting. Everything here is main-actor
+    // confined: the action, the run task, the worker's callback, and the
+    // loading task all inherit the main actor.
+
+    /// "12-16 14:03:22": compact, chronologically sortable, and easy to
+    /// align with device logs.
+    private static let traceStamp: DateFormatter = {
+        let formatter = DateFormatter()
+        formatter.dateFormat = "MM-dd HH:mm:ss"
+        formatter.locale = Locale(identifier: "en_US_POSIX")
+        return formatter
+    }()
+
+    private static let summaryCheckpointURL: URL? = {
+        var directory = URL.applicationSupportDirectory.appending(path: "HootzDiagnostics", directoryHint: .isDirectory)
+        do {
+            try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
+            var values = URLResourceValues()
+            values.isExcludedFromBackup = true
+            try? directory.setResourceValues(values)
+            return directory.appending(path: "summary-checkpoint.json", directoryHint: .notDirectory)
+        } catch {
+            return nil
+        }
+    }()
+
+    /// Keeps the durable trace compact even if a run emits a burst of
+    /// reports: the oldest lines are dropped and counted, never rewritten.
+    private static let maxTraceLines = 40
+
+    private static func statusText(_ status: SummaryRunTrace.Status) -> String {
+        switch status {
+        case .running: "Running"
+        case .saved: "Saved"
+        case .savedWithNotice: "Saved with a notice"
+        case .fallback: "Not saved"
+        case .cancelled: "Cancelled"
+        case .interrupted: "Interrupted"
+        case .ended: "Ended"
+        }
+    }
+
+    private static func diagnosticStatusColor(_ status: SummaryRunTrace.Status) -> Color {
+        switch status {
+        case .running, .saved, .savedWithNotice: PopiStyle.jade
+        case .fallback: .orange
+        case .cancelled: PopiStyle.secondaryInk
+        case .interrupted: .red
+        case .ended: PopiStyle.secondaryInk
+        }
+    }
+
+    /// One compact trace line: the timestamp, the chunk counts whenever the
+    /// worker reported a plan, and the sanitized worker message.
+    private static func traceLine(
+        at date: Date,
+        message: String,
+        completedChunks: Int?,
+        totalChunks: Int?
+    ) -> String {
+        var parts = [traceStamp.string(from: date)]
+        if let completedChunks, let totalChunks, totalChunks > 0 {
+            parts.append("\(completedChunks)/\(totalChunks)")
+        }
+        let cleaned = sanitizedWorkerMessage(message)
+        if !cleaned.isEmpty {
+            parts.append(cleaned)
+        }
+        return parts.joined(separator: " · ")
+    }
+
+    /// The only free text ever allowed into the trace: the worker's
+    /// controlled stage message. Whitespace-collapsed so one line stays one
+    /// line, and length-capped so a runaway message cannot bloat the
+    /// checkpoint. No transcript, identifier, title, name, URL, or raw
+    /// error copy is ever recorded.
+    private static func sanitizedWorkerMessage(_ message: String) -> String {
+        let collapsed = message
+            .components(separatedBy: .whitespacesAndNewlines)
+            .filter { !$0.isEmpty }
+            .joined(separator: " ")
+        guard collapsed.count > 120 else { return collapsed }
+        return String(collapsed.prefix(117)) + "…"
+    }
+
+    private static func elapsedText(from start: Date?, now: Date) -> String {
+        guard let start else { return "0:00" }
+        let elapsed = max(0, now.timeIntervalSince(start))
+        return TranscriptTiming.clockString(elapsed) ?? "0:00"
+    }
+
+    private static func diagnosticStatusLine(_ trace: SummaryRunTrace) -> String {
+        let elapsed = max(0, trace.updatedAt.timeIntervalSince(trace.startedAt))
+        let duration = TranscriptTiming.clockString(elapsed) ?? "—"
+        return "\(traceStamp.string(from: trace.startedAt)) → \(traceStamp.string(from: trace.updatedAt))"
+            + " · \(duration) · \(statusText(trace.status))"
+    }
+
+    /// What the copy control exports: the same compact, timestamped lines
+    /// shown on the card, prefixed by the run's sanitized summary. Nothing
+    /// beyond what the card already shows is added.
+    private static func diagnosticPlainText(_ trace: SummaryRunTrace) -> String {
+        var lines = [
+            "Hootz summarize diagnostic",
+            "status: \(statusText(trace.status))",
+            diagnosticStatusLine(trace),
+        ]
+        if trace.droppedLineCount > 0 {
+            lines.append(
+                "… \(trace.droppedLineCount) earlier line\(trace.droppedLineCount == 1 ? "" : "s") trimmed"
+            )
+        }
+        lines.append(contentsOf: trace.lines)
+        return lines.joined(separator: "\n")
+    }
+
+    /// The sanitized terminal word persisted for a status. nil means the run
+    /// was still in flight — after a relaunch, that reads as interrupted.
+    private static func terminalStatusString(for status: SummaryRunTrace.Status) -> String? {
+        switch status {
+        case .running: nil
+        case .saved: "saved"
+        case .savedWithNotice: "saved-notice"
+        case .fallback: "fallback"
+        case .cancelled: "cancelled"
+        case .interrupted, .ended: nil
+        }
+    }
+
+    /// The terminal word written into the trace's last line.
+    private static func terminalTraceWord(_ status: SummaryRunTrace.Status) -> String {
+        switch status {
+        case .running: "ended"
+        case .saved: "saved"
+        case .savedWithNotice: "saved with a notice"
+        case .fallback: "not saved"
+        case .cancelled: "cancelled"
+        case .interrupted: "interrupted"
+        case .ended: "ended"
+        }
+    }
+
+    // MARK: - Key points
+
+    /// The extractive summary, rendered as the verbatim lines it is made of.
+    ///
+    /// It is deliberately a different section from Summary: a generated
+    /// summary is prose that must be verified against the transcript, while a
+    /// key point *is* a transcript line, so there is nothing to verify. Each row
+    /// carries its clock stamp and speaker (when stored) and taps through to
+    /// that exact line. `meeting.keyPoints == nil` means the pass never ran;
+    /// an empty array means it ran and no line qualified — two different facts,
+    /// and the copy says which one it is.
+    private func keyPointsSection(for meeting: MeetingRecord, scroll: ScrollViewProxy) -> some View {
+        let points = meeting.keyPoints ?? []
+        return Section {
+            if points.isEmpty {
+                Text(keyPointsEmptyMessage(for: meeting))
+                    .font(.subheadline)
+                    .foregroundStyle(PopiStyle.secondaryInk)
+                    .fixedSize(horizontal: false, vertical: true)
+            }
+            ForEach(points) { bullet in
+                keyPointRow(bullet, scroll: scroll)
+            }
+        } header: {
+            sectionHeader("Key points", anchor: .keyPoints)
+        }
+    }
+
+    private func keyPointsEmptyMessage(for meeting: MeetingRecord) -> String {
+        guard meeting.hasTranscriptText else {
+            return "No transcript text was saved, so there are no key points."
+        }
+        if meeting.keyPoints == nil {
+            return "Key points are read from the transcript when this meeting opens."
+        }
+        return "No line in this transcript was long enough to be a key point."
+    }
+
+    private func keyPointRow(_ bullet: ExtractiveBullet, scroll: ScrollViewProxy) -> some View {
+        Button {
+            // The bullet's id is the first contributing segment's stable id,
+            // which is also the transcript row's anchor; a merged bullet opens
+            // at the first line it folded in.
+            reveal(bullet.id, with: scroll)
+        } label: {
+            VStack(alignment: .leading, spacing: 6) {
+                HStack(spacing: 8) {
+                    Text(bullet.clockStamp ?? "—")
+                        .font(.caption.monospacedDigit())
+                        .foregroundStyle(PopiStyle.secondaryInk)
+                    if let speaker = bullet.speakerLabel {
+                        Text(speaker)
+                            .font(.caption.weight(.semibold))
+                            .foregroundStyle(PopiStyle.secondaryInk)
+                    }
+                    Spacer(minLength: 0)
+                }
+                Text(bullet.text)
+                    .font(.subheadline)
+                    .foregroundStyle(PopiStyle.ink)
+                    .multilineTextAlignment(.leading)
+                    .fixedSize(horizontal: false, vertical: true)
+            }
+            .frame(maxWidth: .infinity, alignment: .leading)
+            .contentShape(Rectangle())
+        }
+        .buttonStyle(.plain)
+        .accessibilityHint("Shows this line in the transcript")
+    }
+
+    // MARK: - Section headers
+
+    private func sectionHeader(_ title: String) -> some View {
+        Text(title)
+            .font(.subheadline.weight(.semibold))
+            .foregroundStyle(PopiStyle.secondaryInk)
+            .textCase(nil)
+    }
+
+    private func sectionHeader(_ title: String, anchor: Anchor) -> some View {
+        sectionHeader(title)
+            .id(anchor.rawValue)
+    }
+
+    // MARK: - Recording history
+
+    private func captureHistory(_ events: [CaptureGapEvent]) -> some View {
+        Section {
+            ForEach(events.indices, id: \.self) { index in
+                let event = events[index]
+                VStack(alignment: .leading, spacing: 4) {
+                    Text(captureEventTitle(event.kind))
+                        .foregroundStyle(PopiStyle.ink)
+                    Text(event.at.formatted(date: .abbreviated, time: .shortened))
+                        .font(.footnote.monospacedDigit())
+                        .foregroundStyle(PopiStyle.secondaryInk)
+                }
+            }
+        } header: {
+            sectionHeader("Recording history", anchor: .history)
+        } footer: {
+            Text("Timestamps count captured audio. Pauses are shown separately.")
+        }
+    }
+
+    private func captureEventTitle(_ kind: CaptureGapEvent.Kind) -> String {
+        switch kind {
+        case .privacyPause: "Paused for privacy"
+        case .privacyResume: "Resumed recording"
+        case .interruption: "Recording interrupted"
+        case .interruptionResume: "Resumed after interruption"
+        case .routeChange: "Audio route changed"
+        case .timedStop: "Stopped at the timer limit"
+        case .failure: "Recording stopped after an error"
+        case .recoveredWithoutFinish: "Recovered without a verified finish"
+        }
+    }
+
+    // MARK: - Action items
+
+    /// Cited, local action-item suggestions. Unconfirmed proposals whose
+    /// cited line was corrected are already invalidated in storage; this
+    /// list also drops any that slipped through with a stale citation, and
+    /// keeps confirmed ones (flagged stale below, never silently deleted).
+    private func currentActionItems(
+        for meeting: MeetingRecord,
+        lookup: MeetingReadLookup
+    ) -> [ProposedActionItem] {
+        (meeting.actionItems ?? []).filter { $0.confirmed || !lookup.isStaleActionItem($0) }
+    }
+
+    private func actionItemsSection(
+        for meeting: MeetingRecord,
+        lookup: MeetingReadLookup,
+        scroll: ScrollViewProxy
+    ) -> some View {
+        let items = currentActionItems(for: meeting, lookup: lookup)
+        return Section {
+            if meeting.hasTranscriptText {
+                Button {
+                    proposeItems()
+                } label: {
+                    Label(
+                        proposingItems
+                            ? "Suggesting…"
+                            : (items.isEmpty ? "Suggest action items" : "Regenerate suggestions"),
+                        systemImage: "checklist"
+                    )
+                    .font(.subheadline)
+                }
+                .foregroundStyle(PopiStyle.jade)
+                .buttonStyle(.borderless)
+                .disabled(proposingItems || probe.recording)
+            }
+            if let itemNotice {
+                Text(itemNotice)
+                    .font(.footnote)
+                    .foregroundStyle(PopiStyle.secondaryInk)
+            }
+            ForEach(items) { item in
+                actionItemRow(item, in: meeting, lookup: lookup, scroll: scroll)
+            }
+        } header: {
+            sectionHeader("Actions", anchor: .actions)
+        } footer: {
+            Text("Tap a suggestion to check its source. Confirm it to create a task.")
+        }
+    }
+
+    private func actionItemRow(
+        _ item: ProposedActionItem,
+        in meeting: MeetingRecord,
+        lookup: MeetingReadLookup,
+        scroll: ScrollViewProxy
+    ) -> some View {
+        VStack(alignment: .leading, spacing: 6) {
+            HStack(spacing: 8) {
+                Label(item.confirmed ? "Confirmed" : "Suggestion", systemImage: item.confirmed ? "checkmark.circle.fill" : "lightbulb")
+                    .font(.subheadline.weight(.semibold))
+                    .foregroundStyle(item.confirmed ? PopiStyle.jade : PopiStyle.secondaryInk)
+                Text(assignmentTitle(item.displayAssignment))
+                    .font(.caption2.weight(.semibold))
+                    .padding(.horizontal, 6)
+                    .padding(.vertical, 2)
+                    .background(Capsule().fill(PopiStyle.canvas))
+                    .foregroundStyle(PopiStyle.secondaryInk)
+                if item.isCompleted {
+                    Label("Done", systemImage: "checkmark.seal.fill")
+                        .font(.caption2.weight(.semibold))
+                        .foregroundStyle(PopiStyle.jade)
+                }
+            }
+            Text(item.text)
+                .font(.subheadline)
+                .foregroundStyle(PopiStyle.ink)
+                .strikethrough(item.isCompleted, color: PopiStyle.secondaryInk)
+                .textSelection(.enabled)
+            if let owner = item.owner, !owner.isEmpty {
+                Text("Owner: \(owner)")
+                    .font(.caption)
+                    .foregroundStyle(PopiStyle.secondaryInk)
+            }
+            if let due = item.due, !due.isEmpty {
+                Text("Due: \(due)")
+                    .font(.caption)
+                    .foregroundStyle(PopiStyle.secondaryInk)
+            }
+            // The verified verbatim evidence, quoted so it reads as a quote.
+            Text("“\(item.evidence)”")
+                .font(.caption)
+                .italic()
+                .foregroundStyle(PopiStyle.secondaryInk)
+                .textSelection(.enabled)
+            if let review = item.review {
+                reviewBanner(review)
+            }
+            if let segment = lookup.segment(for: item.sourceID) {
+                Button {
+                    // Source taps move the stable citation mark to the exact
+                    // existing transcript row; the id is the segment's anchor.
+                    reveal(item.sourceID, with: scroll)
+                } label: {
+                    Label(
+                        segment.displayStamp.map { "Cited line \($0)" } ?? "Cited line",
+                        systemImage: "arrow.down.circle"
+                    )
+                    .font(.caption)
+                }
+                .foregroundStyle(PopiStyle.jade)
+                .buttonStyle(.borderless)
+            }
+            if lookup.isStaleActionItem(item) {
+                Label("The cited line was corrected — verify this item.", systemImage: "exclamationmark.triangle")
+                    .font(.caption2)
+                    .foregroundStyle(.orange)
+            }
+            HStack {
+                if !item.confirmed {
+                    Button("Confirm") {
+                        perform { try probe.confirmActionItem(meetingID: meetingID, itemID: item.id) }
+                    }
+                    .buttonStyle(.borderless)
+                } else {
+                    // Reversible done state (M3): the item keeps its citation
+                    // and identity, so reopening restores exactly what it was.
+                    Button(item.isCompleted ? "Reopen" : "Mark done") {
+                        perform {
+                            try probe.setActionItemCompleted(
+                                meetingID: meetingID,
+                                itemID: item.id,
+                                completed: !item.isCompleted
+                            )
+                        }
+                    }
+                    .buttonStyle(.borderless)
+                }
+                Button("Dismiss", role: .destructive) {
+                    perform { try probe.dismissActionItem(meetingID: meetingID, itemID: item.id) }
+                }
+                .buttonStyle(.borderless)
+            }
+            .font(.caption)
+        }
+        .padding(.vertical, 4)
+    }
+
+    /// A changed deadline or a cancellation is shown on the confirmed item it
+    /// affects, never as a second item. The founder decides what is true.
+    private func reviewBanner(_ review: ActionItemReview) -> some View {
+        VStack(alignment: .leading, spacing: 2) {
+            switch review.flag {
+            case .dueChanged:
+                Label(
+                    "Deadline changed: \(review.previousDue ?? "none") → \(review.proposedDue ?? "none")",
+                    systemImage: "calendar.badge.exclamationmark"
+                )
+            case .cancelled:
+                Label("This may have been cancelled", systemImage: "xmark.circle")
+            }
+            Text("“\(review.evidence)”")
+                .italic()
+        }
+        .font(.caption2)
+        .foregroundStyle(.orange)
+        .fixedSize(horizontal: false, vertical: true)
+    }
+
+    private func assignmentTitle(_ assignment: ActionItemAssignment) -> String {
+        switch assignment {
+        case .mine: "Mine"
+        case .others: "Theirs"
+        case .needsReview: "Needs review"
+        }
+    }
+
+    private func proposeItems() {
+        guard !proposingItems else { return }
+        itemNotice = nil
+        proposingItems = true
+        Task { @MainActor in
+            defer { proposingItems = false }
+            // proposeActionItems reports through this return value, never
+            // the shared status line; nil means verified items were saved.
+            itemNotice = await probe.proposeActionItems(meetingID)
+        }
+    }
+
+    // MARK: - Calendar events (M7)
+
+    /// Deterministic, reviewable event suggestions. Re-scanned on open (see the
+    /// `.task` above) and by the explicit button here. Confirmation is a local
+    /// decision only: no calendar write happens in this build.
+    private func eventsSection(
+        for meeting: MeetingRecord,
+        lookup: MeetingReadLookup,
+        scroll: ScrollViewProxy
+    ) -> some View {
+        let suggestions = meeting.visibleEventSuggestions
+        return Section {
+            if meeting.hasTranscriptText {
+                Button {
+                    Task {
+                        _ = await probe.refreshCalendarEventSuggestions(
+                            for: meetingID,
+                            force: true
+                        )
+                    }
+                } label: {
+                    Label(
+                        suggestions.isEmpty ? "Find dated events" : "Scan again for events",
+                        systemImage: "calendar.badge.plus"
+                    )
+                    .font(.subheadline)
+                }
+                .foregroundStyle(PopiStyle.jade)
+                .buttonStyle(.borderless)
+                .disabled(probe.recording)
+            }
+            if suggestions.isEmpty {
+                Text("No dated events found.")
+                    .font(.footnote)
+                    .foregroundStyle(PopiStyle.secondaryInk)
+                    .fixedSize(horizontal: false, vertical: true)
+            }
+            ForEach(suggestions) { suggestion in
+                eventRow(suggestion, in: meeting, lookup: lookup, scroll: scroll)
+            }
+        } header: {
+            sectionHeader("Events", anchor: .events)
+        } footer: {
+            Text("Confirming saves the suggestion in Hootz. It doesn’t add a calendar event.")
+        }
+    }
+
+    private func eventRow(
+        _ suggestion: CalendarEventSuggestion,
+        in meeting: MeetingRecord,
+        lookup: MeetingReadLookup,
+        scroll: ScrollViewProxy
+    ) -> some View {
+        VStack(alignment: .leading, spacing: 6) {
+            Label(
+                suggestion.confirmed ? "Confirmed" : "Suggestion",
+                systemImage: suggestion.confirmed ? "checkmark.circle.fill" : "calendar.badge.plus"
+            )
+            .font(.subheadline.weight(.semibold))
+            .foregroundStyle(suggestion.confirmed ? PopiStyle.jade : PopiStyle.secondaryInk)
+
+            Text(suggestion.title)
+                .font(.subheadline)
+                .foregroundStyle(PopiStyle.ink)
+                .textSelection(.enabled)
+
+            Text(eventWhenText(suggestion))
+                .font(.caption)
+                .foregroundStyle(PopiStyle.secondaryInk)
+
+            Text("“\(suggestion.sourceText)”")
+                .font(.caption)
+                .italic()
+                .foregroundStyle(PopiStyle.secondaryInk)
+                .textSelection(.enabled)
+
+            if lookup.isStaleEventSuggestion(suggestion) {
+                Label(
+                    "The cited line was corrected — verify this event.",
+                    systemImage: "exclamationmark.triangle"
+                )
+                .font(.caption2)
+                .foregroundStyle(.orange)
+            }
+
+            if let segment = lookup.segment(for: suggestion.sourceID) {
+                Button {
+                    reveal(suggestion.sourceID, with: scroll)
+                } label: {
+                    Label(
+                        segment.displayStamp.map { "Cited line \($0)" } ?? "Cited line",
+                        systemImage: "arrow.down.circle"
+                    )
+                    .font(.caption)
+                }
+                .foregroundStyle(PopiStyle.jade)
+                .buttonStyle(.borderless)
+            }
+
+            HStack {
+                if !suggestion.confirmed {
+                    Button("Confirm") {
+                        perform {
+                            try probe.confirmCalendarEventSuggestion(
+                                meetingID: meetingID,
+                                suggestionID: suggestion.id
+                            )
+                        }
+                    }
+                    .buttonStyle(.borderless)
+                }
+                Button("Dismiss", role: .destructive) {
+                    perform {
+                        try probe.dismissCalendarEventSuggestion(
+                            meetingID: meetingID,
+                            suggestionID: suggestion.id
+                        )
+                    }
+                }
+                .buttonStyle(.borderless)
+            }
+            .font(.caption)
+        }
+        .padding(.vertical, 4)
+    }
+
+    /// One "When" line. A date with no stated time says so instead of showing
+    /// a made-up hour; an unresolved date says that too.
+    private func eventWhenText(_ suggestion: CalendarEventSuggestion) -> String {
+        guard let date = suggestion.startDate else {
+            return "When: \(suggestion.dateText) · date not resolved"
+        }
+        let day = date.formatted(
+            .dateTime.weekday(.abbreviated).month(.abbreviated).day()
+        )
+        if suggestion.hasTime {
+            let time = date.formatted(date: .omitted, time: .shortened)
+            return "When: \(suggestion.dateText) · \(day) · \(time)"
+        }
+        return "When: \(suggestion.dateText) · \(day) · time not stated"
+    }
+
+    // MARK: - Memories
+
+    /// The memory facts this meeting evidences (Build 23). Extraction is an
+    /// explicit action here; review (confirm/reject/edit) lives on the Memories
+    /// screen so a fact's whole ledger is visible in one place. Suggested
+    /// facts are shown neutrally and are never implied to be remembered until
+    /// the founder confirms them.
+    private func memoriesSection(
+        for meeting: MeetingRecord,
+        lookup: MeetingReadLookup
+    ) -> some View {
+        let link = MemoryLink(kind: .meeting, id: meeting.id)
+        let facts = MemoryFactPlanner.ordered(probe.facts.filter { $0.source?.link == link })
+        return Section {
+            if meeting.hasTranscriptText {
+                Button {
+                    readMemories()
+                } label: {
+                    Label(
+                        extractingFacts
+                            ? "Reading…"
+                            : (facts.isEmpty ? "Read memories from this meeting" : "Read memories again"),
+                        systemImage: "sparkles"
+                    )
+                    .font(.subheadline)
+                }
+                .foregroundStyle(PopiStyle.jade)
+                .buttonStyle(.borderless)
+                .disabled(extractingFacts || probe.recording)
+            }
+            if let factsNotice {
+                Text(factsNotice)
+                    .font(.footnote)
+                    .foregroundStyle(PopiStyle.secondaryInk)
+                    .fixedSize(horizontal: false, vertical: true)
+            }
+            ForEach(facts) { fact in
+                memoryRow(fact, in: meeting, lookup: lookup)
+            }
+        } header: {
+            sectionHeader("Memories", anchor: .memories)
+        }
+    }
+
+    private func memoryRow(
+        _ fact: MemoryFact,
+        in meeting: MeetingRecord,
+        lookup: MeetingReadLookup
+    ) -> some View {
+        VStack(alignment: .leading, spacing: 4) {
+            HStack(alignment: .firstTextBaseline, spacing: 8) {
+                Text(memoryCategoryTitle(fact.category))
+                    .font(.caption.weight(.semibold))
+                    .foregroundStyle(PopiStyle.secondaryInk)
+                Spacer(minLength: 8)
+                Text(memoryStateTitle(fact.state))
+                    .font(.caption2)
+                    .foregroundStyle(fact.state == .confirmed ? PopiStyle.jade : PopiStyle.secondaryInk)
+            }
+            Text(fact.text)
+                .font(.subheadline)
+                .foregroundStyle(PopiStyle.ink)
+                .textSelection(.enabled)
+            if lookup.isStaleMemoryFact(fact, meetingID: meeting.id), fact.evidence != nil {
+                Label("The cited line was corrected — verify this memory.", systemImage: "exclamationmark.triangle")
+                    .font(.caption2)
+                    .foregroundStyle(.orange)
+            }
+        }
+        .padding(.vertical, 4)
+        .accessibilityElement(children: .combine)
+        .accessibilityLabel("\(memoryCategoryTitle(fact.category)) memory, \(memoryStateTitle(fact.state)): \(fact.text)")
+    }
+
+    private func memoryCategoryTitle(_ category: MemoryFactCategory) -> String {
+        switch category {
+        case .interesting: return "Interesting"
+        case .system: return "System"
+        case .manual: return "Yours"
+        }
+    }
+
+    private func memoryStateTitle(_ state: MemoryFactReviewState) -> String {
+        switch state {
+        case .suggested: return "Suggested"
+        case .confirmed: return "Confirmed"
+        case .rejected: return "Rejected"
+        }
+    }
+
+    private func readMemories() {
+        guard !extractingFacts else { return }
+        factsNotice = nil
+        extractingFacts = true
+        Task { @MainActor in
+            defer { extractingFacts = false }
+            // The entry point reports through this return value, never the
+            // shared status line.
+            factsNotice = await probe.extractFacts(meetingID)
+        }
+    }
+
+    // MARK: - People
+
+    /// The stored anonymous speakers first (one row per ordinal, with a
+    /// visible Rename control that uses the existing `setSpeakerName` API),
+    /// then the reviewable person suggestions. Stored references whose cited
+    /// lines all disappeared are treated as stale and hidden (never shown
+    /// unsourced); the store itself is rebuilt by corrections and by Find
+    /// people.
+    private func peopleSection(
+        for meeting: MeetingRecord,
+        lookup: MeetingReadLookup,
+        scroll: ScrollViewProxy
+    ) -> some View {
+        let references = (meeting.personReferences ?? [])
+            .filter { !lookup.isStalePersonReference($0) }
+        let ordinals = speakerOrdinals(in: meeting)
+        return Section {
+            ForEach(ordinals, id: \.self) { ordinal in
+                speakerRow(ordinal: ordinal, in: meeting)
+            }
+            if ordinals.isEmpty, meeting.hasTranscriptText {
+                // Report the durable diarization outcome when this build saved
+                // one. Older sessions have no evidence record, so say only
+                // that no labels were saved and never guess a speaker.
+                if let note = meeting.speakerDiarizationNote {
+                    Text(note)
+                        .font(.footnote)
+                        .foregroundStyle(PopiStyle.secondaryInk)
+                        .fixedSize(horizontal: false, vertical: true)
+                } else {
+                    Text("No speaker labels saved.")
+                        .font(.footnote)
+                        .foregroundStyle(PopiStyle.secondaryInk)
+                        .fixedSize(horizontal: false, vertical: true)
+                }
+                // Only renders while the completed job's audio is retained.
+                retranscriptionMenu(for: meeting)
+                    .font(.subheadline)
+                    .foregroundStyle(PopiStyle.jade)
+            }
+            if meeting.hasTranscriptText {
+                Button {
+                    findPeople()
+                } label: {
+                    Label(
+                        findingPeople
+                            ? "Finding…"
+                            : (references.isEmpty ? "Find people" : "Find people again"),
+                        systemImage: "person.2"
+                    )
+                    .font(.subheadline)
+                }
+                .foregroundStyle(PopiStyle.jade)
+                .buttonStyle(.borderless)
+                .disabled(findingPeople || probe.recording)
+            }
+            if let peopleNotice {
+                Text(peopleNotice)
+                    .font(.footnote)
+                    .foregroundStyle(PopiStyle.secondaryInk)
+            }
+            ForEach(references) { reference in
+                personRow(reference, in: meeting, lookup: lookup, scroll: scroll)
+            }
+        } header: {
+            sectionHeader("People", anchor: .people)
+        } footer: {
+            Text("A name mentioned in conversation doesn’t identify who was there or who spoke.")
+        }
+    }
+
+    /// Distinct speaker ordinals in first-appearance order. Ordinals are
+    /// assigned by first appearance by `AnonymousSpeakerTurns`, so this is the
+    /// stable order of the stored turns; no line is used to invent a speaker.
+    private func speakerOrdinals(in meeting: MeetingRecord) -> [Int] {
+        var seen = Set<Int>()
+        return (meeting.speakerTurns ?? []).compactMap { turn in
+            seen.insert(turn.ordinal).inserted ? turn.ordinal : nil
+        }
+    }
+
+    /// One anonymous speaker with the visible rename control. The button opens
+    /// the same naming alert as the transcript chip, so both write through
+    /// `probe.setSpeakerName(meetingID:ordinal:name:)`; the transcript text is
+    /// never rewritten.
+    private func speakerRow(ordinal: Int, in meeting: MeetingRecord) -> some View {
+        let label = meeting.speakerLabel(ordinal: ordinal)
+        let lineCount = (meeting.speakerTurns ?? [])
+            .filter { $0.ordinal == ordinal }
+            .reduce(0) { $0 + $1.segmentIDs.count }
+        let hasName = meeting.speakerName(ordinal: ordinal) != nil
+        let detail = hasName
+            ? "Named label · \(lineCount) attributed line\(lineCount == 1 ? "" : "s")"
+            : "Anonymous · \(lineCount) attributed line\(lineCount == 1 ? "" : "s")"
+        return HStack(alignment: .firstTextBaseline, spacing: 12) {
+            VStack(alignment: .leading, spacing: 2) {
+                Text(label)
+                    .font(.subheadline.weight(.semibold))
+                    .foregroundStyle(PopiStyle.ink)
+                Text(detail)
+                    .font(.caption)
+                    .foregroundStyle(PopiStyle.secondaryInk)
+            }
+            Spacer(minLength: 8)
+            Button("Rename") {
+                speakerNameDraft = meeting.speakerName(ordinal: ordinal) ?? ""
+                namingSpeaker = ordinal
+            }
+            .font(.subheadline)
+            .foregroundStyle(PopiStyle.jade)
+            .buttonStyle(.borderless)
+            .frame(minHeight: 44)
+            .accessibilityLabel("Rename \(label)")
+            .accessibilityHint("Give this anonymous speaker a name. The transcript text is unchanged.")
+        }
+        .padding(.vertical, 4)
+    }
+
+    private func personRow(
+        _ reference: PersonReference,
+        in meeting: MeetingRecord,
+        lookup: MeetingReadLookup,
+        scroll: ScrollViewProxy
+    ) -> some View {
+        let citations = lookup.personReferenceCitations(reference)
+        return VStack(alignment: .leading, spacing: 4) {
+            HStack(alignment: .firstTextBaseline) {
+                Text(reference.displayName)
+                    .font(.subheadline.weight(.semibold))
+                    .foregroundStyle(PopiStyle.ink)
+                Spacer(minLength: 8)
+                Text(relationTitle(reference.relation))
+                    .font(.caption)
+                    .foregroundStyle(PopiStyle.secondaryInk)
+            }
+            if let turns = reference.speakerTurnIDs, !turns.isEmpty {
+                Text("Owns \(turns.count) speaker turn\(turns.count == 1 ? "" : "s") you named")
+                    .font(.caption)
+                    .foregroundStyle(PopiStyle.secondaryInk)
+            }
+            ForEach(citations.prefix(3)) { segment in
+                Button {
+                    reveal(segment.id, with: scroll)
+                } label: {
+                    Label(
+                        segment.displayStamp.map { "Cited line \($0)" } ?? "Cited line",
+                        systemImage: "arrow.down.circle"
+                    )
+                    .font(.caption)
+                }
+                .foregroundStyle(PopiStyle.jade)
+                .buttonStyle(.borderless)
+            }
+            if citations.count > 3 {
+                Text("+\(citations.count - 3) more cited line\(citations.count - 3 == 1 ? "" : "s")")
+                    .font(.caption2)
+                    .foregroundStyle(PopiStyle.secondaryInk)
+            }
+        }
+        .padding(.vertical, 4)
+    }
+
+    private func relationTitle(_ relation: PersonRelation) -> String {
+        switch relation {
+        case .mentioned: return "Mentioned in speech"
+        case .present: return "Present"
+        case .saidBy: return "Their speaking turns"
+        }
+    }
+
+    private func findPeople() {
+        guard !findingPeople else { return }
+        peopleNotice = nil
+        findingPeople = true
+        defer { findingPeople = false }
+        perform {
+            let count = try probe.findPeople(meetingID: meetingID)
+            peopleNotice = count == 0
+                ? "No person names were found in this transcript text."
+                : "\(count) suggestion\(count == 1 ? "" : "s") from cited lines. Review only — nothing is linked yet."
+        }
+    }
+
+    // MARK: - Linked notes
+
+    private func linkedNotesSection(for meeting: MeetingRecord) -> some View {
+        let notes = probe.notes.filter { $0.links.contains(MemoryLink(kind: .meeting, id: meetingID)) }
+        return Section {
+            ForEach(notes) { note in
+                NavigationLink {
+                    BetaNoteDetail(noteID: note.id, probe: probe)
+                } label: {
+                    Label(note.title, systemImage: "doc.text")
+                        .foregroundStyle(PopiStyle.ink)
+                }
+            }
+            if notes.isEmpty {
+                Text("No linked notes yet.")
+                    .font(.subheadline)
+                    .foregroundStyle(PopiStyle.secondaryInk)
+            }
+            Button {
+                newNote = NoteRecord(
+                    id: UUID(), title: "", body: "", modifiedAt: .now,
+                    links: [MemoryLink(kind: .meeting, id: meetingID)]
+                )
+            } label: {
+                Label("Create linked note", systemImage: "link.badge.plus")
+                    .font(.subheadline)
+            }
+            .foregroundStyle(PopiStyle.jade)
+            .buttonStyle(.borderless)
+        } header: {
+            sectionHeader("Linked notes", anchor: .notes)
+        }
+    }
+
+    // MARK: - Transcript
+
+    /// Every recognition pass in one chronological timeline
+    /// (`MeetingRecord.timelineRows`), now grouped into contiguous speaker
+    /// turns. Rows keep their stable citation ids and their stored order; a
+    /// turn breaks only where the stored speaker identity changes, so an
+    /// anonymous "Speaker 1" or an unattributed line is never reassigned to a
+    /// neighbour. Parallel language rows stay in the same turn only when the
+    /// stored evidence attributes them to the same turn; otherwise they remain
+    /// visible as separate turns. Nothing is merged, re-ranked, or dropped.
+    private func transcriptSection(
+        for meeting: MeetingRecord,
+        lookup: MeetingReadLookup
+    ) -> some View {
+        let rows = lookup.timelineRows
+        let groups = turnGroups(from: rows)
+        return Section {
+            if let correction = meeting.undoableCorrection {
+                let stamp = lookup.segment(for: correction.segmentID)?.displayStamp
+                Button {
+                    perform { try probe.undoLastCorrection(meetingID: meetingID) }
+                } label: {
+                    Label(
+                        stamp.map { "Undo last correction (\($0))" } ?? "Undo last correction",
+                        systemImage: "arrow.uturn.backward"
+                    )
+                    .font(.subheadline)
+                }
+                .foregroundStyle(PopiStyle.jade)
+                .buttonStyle(.borderless)
+            }
+            if rows.isEmpty {
+                Text("No final speech recognized.")
+                    .foregroundStyle(PopiStyle.secondaryInk)
+            } else if !meeting.hasSpeakerTurns {
+                // Old sessions have no durable turn evidence. Say so instead
+                // of implying one speaker, and keep every line unattributed.
+                Label(
+                    "No speaker turns were stored for this session. These lines are shown in recorded order without speaker attribution.",
+                    systemImage: "person.crop.circle.badge.questionmark"
+                )
+                .font(.footnote)
+                .foregroundStyle(PopiStyle.secondaryInk)
+                .fixedSize(horizontal: false, vertical: true)
+            }
+            ForEach(groups) { group in
+                turnHeaderRow(group, in: meeting)
+                ForEach(group.rows) { row in
+                    transcriptRow(row, in: meeting)
+                }
+            }
+        } header: {
+            sectionHeader("Transcript", anchor: .transcript)
+        } footer: {
+            Text("Tap a speaker label to name it. Overlapping language passes belong to the same conversation.")
+        }
+    }
+
+    /// Partitions the existing timeline into contiguous turns. Each row appears
+    /// in exactly one group, in timeline order, so parallel language rows are
+    /// never dropped or duplicated. A turn's time range is shown only from real
+    /// recorded ends: if any timed row in the turn lacks an end, only the start
+    /// is shown (never an end borrowed from the next line).
+    private func turnGroups(from rows: [TranscriptTimelineRow]) -> [TranscriptTurnGroup] {
+        guard !rows.isEmpty else { return [] }
+        var chunks: [[TranscriptTimelineRow]] = []
+        for row in rows {
+            if let last = chunks.last,
+               last.first?.segment.speakerTurnID == row.segment.speakerTurnID {
+                chunks[chunks.count - 1].append(row)
+            } else {
+                chunks.append([row])
+            }
+        }
+        return chunks.enumerated().map { index, chunk in
+            let first = chunk[0]
+            let timings = chunk.compactMap(\.segment.timing)
+            return TranscriptTurnGroup(
+                id: "turn:\(index):\(first.id)",
+                speakerTurnID: first.segment.speakerTurnID,
+                speakerOrdinal: first.segment.speakerOrdinal,
+                rows: chunk,
+                start: timings.map(\.start).min(),
+                end: timings.compactMap(\.end).max(),
+                everyTimedRowHasEnd: !timings.isEmpty && timings.allSatisfy { $0.end != nil }
+            )
+        }
+    }
+
+    /// One turn header. Attributed turns lead with the confirmed name, else the
+    /// anonymous ordinal, plus "0:00–0:25" only when a real end exists for
+    /// every timed row. An unattributed run is labelled only as unattributed —
+    /// no speaker is invented for it.
+    private func turnHeaderRow(_ group: TranscriptTurnGroup, in meeting: MeetingRecord) -> some View {
+        Text(turnHeaderText(group, in: meeting))
+            .font(.caption.weight(.semibold))
+            .foregroundStyle(
+                group.speakerTurnID == nil ? PopiStyle.secondaryInk : PopiStyle.jade
+            )
+            .frame(maxWidth: .infinity, alignment: .leading)
+            .padding(.top, 8)
+            .listRowSeparator(.hidden)
+            .listRowBackground(PopiStyle.canvas)
+    }
+
+    private func turnHeaderText(_ group: TranscriptTurnGroup, in meeting: MeetingRecord) -> String {
+        let label: String
+        if let ordinal = group.speakerOrdinal {
+            label = meeting.speakerLabel(ordinal: ordinal)
+        } else if group.speakerTurnID != nil {
+            label = group.rows.first?.segment.speakerLabel ?? "Speaker"
+        } else {
+            label = "Unattributed"
+        }
+        // Unattributed lines already carry their own stamps on each row, so
+        // the run header stays purely about attribution.
+        guard group.speakerTurnID != nil else { return label }
+        guard let start = group.start,
+              let startText = TranscriptTiming.clockString(start) else { return label }
+        if group.everyTimedRowHasEnd,
+           let end = group.end,
+           end > start,
+           let endText = TranscriptTiming.clockString(end) {
+            return "\(label) · \(startText)–\(endText)"
+        }
+        return "\(label) · \(startText)"
+    }
+
+    /// One transcript line. The row id is the segment's stable citation
+    /// anchor. Stamp, language, badges and attribution sit in the adaptive
+    /// metadata line; the words keep the reading column. Metadata and actions
+    /// are above the words, never stolen from them. A line without a stamp
+    /// shows no time at all instead of borrowing one.
+    private func transcriptRow(_ row: TranscriptTimelineRow, in meeting: MeetingRecord) -> some View {
+        let segment = row.segment
+        let isCited = segment.id == highlightedSegmentID
+        let isSearchMatch = segment.id == searchHighlightedSegmentID
+        let isUnclear = meeting.isSegmentUnclear(segment.id)
+        return VStack(alignment: .leading, spacing: 6) {
+            if row.startsGroup, row.isOverlapping {
+                let locales = row.groupLocales.map(Self.shortLocale)
+                Label(
+                    "\(locales.joined(separator: " + ")) · same moment, \(locales.count) passes",
+                    systemImage: "rectangle.stack"
+                )
+                .font(.caption2.weight(.semibold))
+                .foregroundStyle(PopiStyle.secondaryInk)
+                .accessibilityElement(children: .ignore)
+                .accessibilityLabel(
+                    "Recognized in \(locales.joined(separator: " and ")) for the same moment. One conversation, not two speakers."
+                )
+            }
+            HStack(alignment: .top, spacing: 10) {
+                if isCited {
+                    citationMarginMark
+                        .padding(.top, 4)
+                }
+                VStack(alignment: .leading, spacing: 4) {
+                    metadataRow(for: row, in: meeting, isUnclear: isUnclear)
+                    Text(segment.text)
+                        .font(.callout)
+                        .foregroundStyle(PopiStyle.ink)
+                        .textSelection(.enabled)
+                        .padding(.leading, wordLeadingInset(for: segment))
+                    if usesStackedTranscriptMetadata {
+                        actionRow(for: segment, in: meeting)
+                    }
+                }
+            }
+        }
+        .padding(.vertical, 4)
+        .id(segment.id)
+        .listRowSeparator(.hidden)
+        .listRowBackground(
+            isCited
+                ? PopiStyle.persimmon.opacity(0.12)
+                : (isSearchMatch ? PopiStyle.jade.opacity(0.12) : Color.clear)
+        )
+        .accessibilityElement(children: .contain)
+        .accessibilityValue(accessibilityValue(isCited: isCited, isSearchMatch: isSearchMatch))
+    }
+
+    private func accessibilityValue(isCited: Bool, isSearchMatch: Bool) -> String {
+        var values: [String] = []
+        if isCited { values.append("Cited line") }
+        if isSearchMatch { values.append("Current search match") }
+        return values.joined(separator: ", ")
+    }
+
+    /// The warm tab with a dark ink edge: the same little orange tab the
+    /// reader knows from the recorder, reused as the citation margin mark.
+    private var citationMarginMark: some View {
+        RoundedRectangle(cornerRadius: 1.5, style: .continuous)
+            .fill(PopiStyle.persimmon)
+            .overlay(
+                RoundedRectangle(cornerRadius: 1.5, style: .continuous)
+                    .strokeBorder(PopiStyle.ink.opacity(0.55), lineWidth: 1)
+            )
+            .frame(width: 5, height: 26)
+            .accessibilityHidden(true)
+    }
+
+    /// Stamp, language, badges and attribution in one adaptive line, with
+    /// the per-line actions at its trailing edge at standard sizes. At
+    /// accessibility sizes the actions drop below the words so the reading
+    /// column stays full width. Attribution is never derived from a language.
+    @ViewBuilder
+    private func metadataRow(
+        for row: TranscriptTimelineRow,
+        in meeting: MeetingRecord,
+        isUnclear: Bool
+    ) -> some View {
+        let segment = row.segment
+        HStack(alignment: .center, spacing: 8) {
+            if let stamp = segment.displayStamp {
+                Text(stamp)
+                    .font(.caption2.monospacedDigit())
+                    .foregroundStyle(PopiStyle.secondaryInk)
+                    .frame(minWidth: usesStackedTranscriptMetadata ? 0 : transcriptStampInset, alignment: .trailing)
+            }
+            Text(Self.shortLocale(segment.locale))
+                .font(.caption2.weight(.semibold))
+                .foregroundStyle(PopiStyle.secondaryInk)
+            if row.isBilingual {
+                Text("bilingual")
+                    .font(.caption2.weight(.semibold))
+                    .foregroundStyle(PopiStyle.jade)
+                    .padding(.horizontal, 6)
+                    .padding(.vertical, 1)
+                    .background(PopiStyle.jade.opacity(0.12), in: Capsule())
+                    .accessibilityLabel("The same words were also recognized in another language pass")
+            }
+            if isUnclear {
+                Text("unclear")
+                    .font(.caption2.weight(.semibold))
+                    .foregroundStyle(.orange)
+                    .padding(.horizontal, 6)
+                    .padding(.vertical, 1)
+                    .background(Color.orange.opacity(0.14), in: Capsule())
+                    .accessibilityLabel("You marked this line unclear. Its words were not guessed or rewritten.")
+            }
+            if let ordinal = segment.speakerOrdinal {
+                speakerChip(ordinal: ordinal, in: meeting)
+            } else if let speaker = segment.speakerLabel {
+                Text(speaker)
+                    .font(.caption2.weight(.semibold))
+                    .foregroundStyle(PopiStyle.jade)
+            }
+            Spacer(minLength: 4)
+            if !usesStackedTranscriptMetadata {
+                actionButtons(for: segment, in: meeting)
+            }
+        }
+    }
+
+    private func actionRow(for segment: TranscriptSegment, in meeting: MeetingRecord) -> some View {
+        HStack(spacing: 4) {
+            Spacer(minLength: 0)
+            actionButtons(for: segment, in: meeting)
+        }
+    }
+
+    /// The existing per-line controls, unchanged in behavior: mark or clear
+    /// unclear, and open the correction sheet. Each keeps a 44 pt target.
+    private func actionButtons(for segment: TranscriptSegment, in meeting: MeetingRecord) -> some View {
+        let isUnclear = meeting.isSegmentUnclear(segment.id)
+        return HStack(spacing: 0) {
+            Button {
+                perform {
+                    try probe.setSegmentUnclear(
+                        meetingID: meetingID,
+                        segmentID: segment.id,
+                        isUnclear: !meeting.isSegmentUnclear(segment.id)
+                    )
+                }
+            } label: {
+                Image(systemName: isUnclear ? "questionmark.circle.fill" : "questionmark.circle")
+                    .font(.footnote)
+                    .frame(width: 44, height: 44)
+                    .contentShape(Rectangle())
+            }
+            .buttonStyle(.borderless)
+            .foregroundStyle(isUnclear ? Color.orange : PopiStyle.secondaryInk)
+            .accessibilityLabel(isUnclear
+                ? "Remove the unclear mark from this line"
+                : "Flag this line as unclear")
+            Button {
+                draft = segment.text
+                editing = segment
+            } label: {
+                Image(systemName: "pencil")
+                    .font(.footnote)
+                    .frame(width: 44, height: 44)
+                    .contentShape(Rectangle())
+            }
+            .buttonStyle(.borderless)
+            .foregroundStyle(PopiStyle.jade)
+            .accessibilityLabel("Correct transcript line")
+        }
+    }
+
+    private var usesStackedTranscriptMetadata: Bool {
+        dynamicTypeSize >= .accessibility1
+    }
+
+    /// Keeps the words aligned under the language metadata, with the stamp in
+    /// a narrow margin that scales with Dynamic Type. A line without a stamp
+    /// keeps the full width instead of borrowing a time it does not have.
+    private func wordLeadingInset(for segment: TranscriptSegment) -> CGFloat {
+        guard !usesStackedTranscriptMetadata, segment.displayStamp != nil else { return 0 }
+        return transcriptStampInset + 8
+    }
+
+    /// The speaker chip is the naming affordance: it shows the confirmed
+    /// name, "Me", or the anonymous label, and opens rename / mark-me / reset.
+    /// Renaming is keyed by ordinal, so it survives text corrections.
+    private func speakerChip(ordinal: Int, in meeting: MeetingRecord) -> some View {
+        let label = meeting.speakerLabel(ordinal: ordinal)
+        let named = meeting.speakerName(ordinal: ordinal) != nil
+        let isSelf = meeting.isSelfSpeaker(ordinal: ordinal)
+        return Menu {
+            Button("Name this speaker…", systemImage: "person.crop.circle.badge.plus") {
+                speakerNameDraft = meeting.speakerName(ordinal: ordinal) ?? ""
+                namingSpeaker = ordinal
+            }
+            if isSelf {
+                Button("Unmark me", systemImage: "person.crop.circle.badge.minus") {
+                    perform { try probe.setSpeakerSelf(meetingID: meetingID, ordinal: ordinal, isSelf: false) }
+                }
+            } else {
+                Button("This is me", systemImage: "person.crop.circle") {
+                    perform { try probe.setSpeakerSelf(meetingID: meetingID, ordinal: ordinal, isSelf: true) }
+                }
+            }
+            if named || isSelf {
+                Button("Reset label", systemImage: "arrow.uturn.backward", role: .destructive) {
+                    perform {
+                        try probe.setSpeakerName(meetingID: meetingID, ordinal: ordinal, name: nil)
+                        try probe.setSpeakerSelf(meetingID: meetingID, ordinal: ordinal, isSelf: false)
+                    }
+                }
+            }
+        } label: {
+            HStack(spacing: 2) {
+                Text(label)
+                    .font(.caption2.weight(.semibold))
+                    .foregroundStyle(PopiStyle.jade)
+                Image(systemName: "chevron.down")
+                    .font(.system(size: 8, weight: .bold))
+                    .foregroundStyle(PopiStyle.jade)
+            }
+        }
+        .buttonStyle(.borderless)
+        .accessibilityLabel("Speaker options for \(label)")
+    }
+
+    private static func shortLocale(_ locale: String) -> String {
+        let code = locale.split(separator: "-", maxSplits: 1).first.map(String.init) ?? locale
+        return code.uppercased()
+    }
+
+    private var showingError: Binding<Bool> {
+        Binding(get: { errorMessage != nil }, set: { if !$0 { errorMessage = nil } })
+    }
+
+    private func perform(_ action: () throws -> Void) {
+        do { try action() }
+        catch { errorMessage = error.localizedDescription }
+    }
+}
+
+/// A contiguous run of timeline rows sharing one stored speaker turn (or one
+/// run with no attribution at all). Built only by partitioning
+/// `MeetingRecord.timelineRows` in order, so every row stays present exactly
+/// once and each keeps its stable citation id.
+private struct TranscriptTurnGroup: Identifiable {
+    let id: String
+    /// `SpeakerTurn.id` when this run has durable speaker evidence; nil means
+    /// unattributed. Never derived from language or text.
+    let speakerTurnID: String?
+    let speakerOrdinal: Int?
+    let rows: [TranscriptTimelineRow]
+    /// Earliest recorded start and latest recorded end in this run; both come
+    /// from real line stamps and are never inferred from a neighbour.
+    let start: Double?
+    let end: Double?
+    /// True only when every timed row in the run carried a real end, so the
+    /// header may show a start–end range instead of a start alone.
+    let everyTimedRowHasEnd: Bool
+}
+
+/// One derived read-side projection of a single meeting: the timeline rows and
+/// an id lookup over the same current segments. Built once per meeting version
+/// by `MeetingReadLookupCache` and passed to the rows and citation taps, so no
+/// row rebuilds `MeetingRecord.segments` or re-merges the timeline.
+private struct MeetingReadLookup {
+    let timelineRows: [TranscriptTimelineRow]
+    let chronologicalSegments: [TranscriptSegment]
+    let segmentsByID: [String: TranscriptSegment]
+
+    init(meeting: MeetingRecord) {
+        let segments = meeting.segments
+        let rows = meeting.timelineRows(from: segments)
+        timelineRows = rows
+        // `timelineRows` is built from `chronologicalSegments` in the same
+        // order and with each segment present exactly once.
+        chronologicalSegments = rows.map(\.segment)
+        var byID: [String: TranscriptSegment] = [:]
+        byID.reserveCapacity(rows.count)
+        // Keep the first match, exactly like `segments.first(where:)`.
+        for segment in segments where byID[segment.id] == nil {
+            byID[segment.id] = segment
+        }
+        segmentsByID = byID
+    }
+
+    func segment(for id: String) -> TranscriptSegment? {
+        segmentsByID[id]
+    }
+
+    /// Mirrors `MeetingRecord.isStaleActionItem` against the cached segments.
+    func isStaleActionItem(_ item: ProposedActionItem) -> Bool {
+        guard let segment = segment(for: item.sourceID) else { return true }
+        return segment.text != item.sourceText
+    }
+
+    /// Mirrors `MeetingRecord.isStaleEventSuggestion` against the cached segments.
+    func isStaleEventSuggestion(_ suggestion: CalendarEventSuggestion) -> Bool {
+        guard let segment = segment(for: suggestion.sourceID) else { return true }
+        return segment.text != suggestion.sourceText
+    }
+
+    /// Mirrors `MeetingRecord.isStaleMemoryFact` against the cached segments.
+    func isStaleMemoryFact(_ fact: MemoryFact, meetingID: UUID) -> Bool {
+        guard let source = fact.source else { return false }
+        guard source.kind == .meeting, source.recordID == meetingID else { return true }
+        guard let segmentID = source.segmentID else { return false }
+        guard let segment = segment(for: segmentID) else { return true }
+        guard let evidence = fact.evidence, !evidence.isEmpty else { return false }
+        return !MeetingSummarizer.clamped(segment.text).contains(evidence)
+    }
+
+    /// Mirrors `MeetingRecord.personReferenceCitations` in timeline order.
+    func personReferenceCitations(_ reference: PersonReference) -> [TranscriptSegment] {
+        let cited = Set(reference.evidenceSegmentIDs)
+        return chronologicalSegments.filter { cited.contains($0.id) }
+    }
+
+    /// Mirrors `MeetingRecord.isStalePersonReference`.
+    func isStalePersonReference(_ reference: PersonReference) -> Bool {
+        personReferenceCitations(reference).isEmpty
+    }
+}
+
+/// Invalidates the one current-meeting lookup when its transcript inputs
+/// change. Only the meeting on screen is ever resolved, so opening one meeting
+/// never parses the rest of the library.
+private final class MeetingReadLookupCache {
+    struct Key: Equatable {
+        let meetingID: UUID
+        let passes: [MeetingTranscriptPass]
+        let speakerTurns: [SpeakerTurn]?
+        let speakerNames: [Int: String]?
+        let selfSpeakerOrdinal: Int?
+
+        init(_ meeting: MeetingRecord) {
+            meetingID = meeting.id
+            passes = meeting.passes
+            speakerTurns = meeting.speakerTurns
+            speakerNames = meeting.speakerNames
+            selfSpeakerOrdinal = meeting.selfSpeakerOrdinal
+        }
+    }
+
+    private var key: Key?
+    private var lookup: MeetingReadLookup?
+
+    func resolved(for meeting: MeetingRecord, key current: Key) -> MeetingReadLookup {
+        if current == key, let cached = lookup { return cached }
+        let fresh = MeetingReadLookup(meeting: meeting)
+        key = current
+        lookup = fresh
+        return fresh
+    }
+}
+
+/// One manual summarize run's trace (Build 37): the live run on this screen,
+/// or the last persisted run loaded from the durable checkpoint. Carries
+/// only timestamps, chunk counts, worker-controlled messages, and a
+/// sanitized terminal status.
+private struct SummaryRunTrace: Equatable {
+    enum Status: Equatable {
+        case running
+        case saved
+        case savedWithNotice
+        case fallback
+        case cancelled
+        case interrupted
+        case ended
+    }
+
+    /// Where the trace came from: the run on this screen, or the durable
+    /// last-run checkpoint loaded from storage.
+    enum Origin: Equatable {
+        case thisScreen
+        case deviceCheckpoint
+    }
+
+    var startedAt: Date
+    var updatedAt: Date
+    var status: Status
+    var origin: Origin
+    /// Trace lines trimmed from the front to keep the record compact.
+    var droppedLineCount: Int
+    var lines: [String]
+}
+
+/// The UserDefaults checkpoint payload (Build 37). Persisted so the last
+/// summarize run's stage and trace survive a crash; written only from a
+/// live run on the meeting screen. Deliberately excludes everything
+/// private: no transcript text, no meeting or person identifiers, no
+/// titles, names, URLs, or raw error strings — only timestamps, chunk
+/// counts, worker-controlled progress messages, and one sanitized
+/// terminal status word ("saved", "saved-notice", "fallback",
+/// "cancelled"; absent while the run is in flight, which after a relaunch
+/// reads as an interruption).
+private struct SummaryDiagnosticCheckpoint: Codable {
+    var startedAt: Date
+    var updatedAt: Date
+    var terminalStatus: String?
+    var droppedLineCount: Int
+    var lines: [String]
+}
+
+/// Process-wide in-flight guard for the manual summarize run (Build 37). A
+/// run started on one screen keeps going after that screen is popped — the
+/// model's work is never discarded — so a fresh screen must not be able to
+/// start a second concurrent pass over the same store. It also lets the
+/// diagnostic distinguish "still running" from "interrupted by a crash"
+/// when a checkpoint without a terminal status is loaded. Main-actor
+/// confined: the action, the run task, and the worker's progress callback
+/// all run there.
+@MainActor
+private final class ManualSummaryRunGate {
+    static var isRunning = false
+}
+

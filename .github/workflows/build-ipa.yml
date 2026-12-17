@@ -1,0 +1,122 @@
+name: Build unsigned IPA
+
+# Manual beta builds: Actions -> "Build unsigned IPA" -> Run workflow,
+# enter the CFBundleVersion (e.g. 37). Produces the same unsigned IPA as
+# `bash prototype/build-polyglot-ipa.sh artifacts <N>` on a Mac with
+# Xcode 27, publishes it as a GitHub Release asset for Sideloadly.
+
+on:
+  workflow_dispatch:
+    inputs:
+      build_number:
+        description: "CFBundleVersion for this beta build (10-9999)"
+        required: true
+        default: "37"
+        type: string
+
+permissions:
+  contents: write
+
+concurrency:
+  group: build-ipa
+  cancel-in-progress: false
+
+jobs:
+  build:
+    name: HootzGate0 build ${{ inputs.build_number }} (Xcode 27, arm64)
+    # GitHub's arm64 macOS image with Xcode 27.0 / iPhoneOS 27.0 SDK.
+    # Standard runner: free minutes on this public repo.
+    runs-on: xcode-27
+    timeout-minutes: 120
+    env:
+      BUILD_NUMBER: ${{ inputs.build_number }}
+      # build-polyglot-ipa.sh reuses these instead of resolving into its
+      # throwaway work dir, so actions/cache can carry them between runs.
+      SOURCE_PACKAGES: ${{ github.workspace }}/.cache/SourcePackages
+      HOOTZ_DERIVED_DATA: ${{ github.workspace }}/.cache/DerivedData
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Select Xcode 27.0 (iOS SDK 27.0)
+        uses: maxim-lobanov/setup-xcode@v1
+        with:
+          xcode-version: "27.0"
+
+      - name: Verify toolchain
+        run: |
+          xcodebuild -version
+          sdk="$(xcrun --sdk iphoneos --show-sdk-version)"
+          if [ "$sdk" != "27.0" ]; then
+            echo "Expected iOS SDK 27.0; found $sdk" >&2
+            exit 1
+          fi
+
+      - name: Install XcodeGen (project.yml requires >= 2.46.0 for package traits)
+        run: |
+          brew install xcodegen
+          xcodegen --version
+
+      - name: Cache SwiftPM checkouts
+        uses: actions/cache@v4
+        with:
+          path: .cache/SourcePackages
+          key: sourcepackages-${{ runner.os }}-${{ hashFiles('prototype/Package.resolved') }}
+
+      - name: Cache DerivedData
+        uses: actions/cache@v4
+        with:
+          path: .cache/DerivedData
+          key: deriveddata-${{ runner.os }}-${{ hashFiles('prototype/**') }}
+          restore-keys: |
+            deriveddata-${{ runner.os }}-
+
+      - name: Build unsigned IPA (full post-build verification runs inside the script)
+        run: bash prototype/build-polyglot-ipa.sh "$RUNNER_TEMP/artifacts" "$BUILD_NUMBER"
+
+      - name: Show xcodebuild log on failure
+        if: failure()
+        run: |
+          for log in "$RUNNER_TEMP"/artifacts/hootz-polyglot-xcodebuild.*; do
+            if [ -f "$log" ]; then
+              echo "== $log (last 400 lines) =="
+              tail -n 400 "$log"
+            fi
+          done
+
+      - name: Record SHA-256
+        id: sha
+        run: |
+          ipa="$RUNNER_TEMP/artifacts/HootzGate0-build${BUILD_NUMBER}-unsigned.ipa"
+          sha="$(shasum -a 256 "$ipa" | awk '{print $1}')"
+          size="$(stat -f%z "$ipa")"
+          echo "sha256=$sha" >> "$GITHUB_OUTPUT"
+          echo "size=$size" >> "$GITHUB_OUTPUT"
+          {
+            echo "### HootzGate0 build ${BUILD_NUMBER}"
+            echo ""
+            echo "- SHA-256: \`$sha\`"
+            echo "- Size: $size bytes"
+          } >> "$GITHUB_STEP_SUMMARY"
+
+      - name: Upload IPA artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: HootzGate0-build${{ inputs.build_number }}-unsigned
+          path: ${{ runner.temp }}/artifacts/HootzGate0-build${{ inputs.build_number }}-unsigned.ipa
+          if-no-files-found: error
+
+      - name: Publish GitHub Release
+        uses: softprops/action-gh-release@v2
+        with:
+          tag_name: build-${{ inputs.build_number }}
+          name: Build ${{ inputs.build_number }}
+          body: |
+            Unsigned HootzGate0 build ${{ inputs.build_number }} (iOS 27.0+, arm64).
+
+            Install with Sideloadly using the same signing identity as the
+            previous beta so the app updates in place and keeps its data.
+
+            SHA-256: `${{ steps.sha.outputs.sha256 }}`
+            Size: ${{ steps.sha.outputs.size }} bytes
+          files: ${{ runner.temp }}/artifacts/HootzGate0-build${{ inputs.build_number }}-unsigned.ipa
+          fail_on_unmatched_files: true

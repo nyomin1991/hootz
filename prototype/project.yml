@@ -1,0 +1,173 @@
+name: HootzGate0
+options:
+  bundleIdPrefix: com.hootz
+  deploymentTarget:
+    iOS: "27.0"
+  # SwiftPM package traits are declared under `packages` below. XcodeGen only
+  # writes package-reference traits into the generated project from 2.46.0
+  # onward; older versions fail here instead of silently dropping them.
+  minimumXcodeGenVersion: "2.46.0"
+packages:
+  MLXAudio:
+    url: https://github.com/Blaizzy/mlx-audio-swift.git
+    revision: ea001a1087a813abd1d73d7267fb9f807bddb319
+  # U3 on-device speaker diarization. Pinned to tag v0.18.7
+  # (commit a4a2679) so a moved branch cannot change what a released build
+  # links. At this pin `Package@swift-6.2.swift` (the manifest Xcode 27's
+  # Swift 6.4 toolchain selects) exposes opt-out traits and defaults to
+  # ["NemoTextProcessing", "TTS", "Diarizer"]. Hootz only calls the diarizer
+  # (`Gate1Sections.OnDeviceSpeakerDiarizer`), so listing `Diarizer` here is an
+  # explicit trait selection that replaces those defaults: the unused
+  # `LuxTtsG2pResources` bundle (GPL-3.0-or-later / CC-BY-SA-4.0-derived
+  # lexicon) and the unused `NemoTextProcessing` xcframework drop out of the
+  # build graph while diarization itself is unchanged. build-polyglot-ipa.sh
+  # checks the generated project's trait list and the built app for both.
+  FluidAudio:
+    url: https://github.com/FluidInference/FluidAudio.git
+    revision: a4a2679591e9c9c2fa73c417f60c5cdc1930bdfb
+    traits:
+      - Diarizer
+  # (MiniLM/swift-embeddings deliberately removed 16 Dec: its MLTensor runtime is
+  # Float32-only, so MiniLM cost ~471 MB resident. The extractive key-points use
+  # the deterministic LexicalEmbedder; Qwen3 is the single on-device model.)
+  # Qwen3 generation (MLXLanguageModel → LanguageModelSession). Pinned to
+  # 3.33.0 (commit ca661dc); mlx-swift-lm requires mlx-swift `.upToNextMinor
+  # from "0.33.0"`, which intersects MLXAudio's `upToNextMajor`, so both resolve
+  # at mlx-swift 0.33.1. MLXLLM must link in this target (TrampolineModelFactory
+  # registration). Inference loads only from the installed snapshot directory.
+  mlx-swift-lm:
+    url: https://github.com/ml-explore/mlx-swift-lm.git
+    revision: ca661dc6885f8603e911746838b60d312439a368
+  swift-huggingface:
+    url: https://github.com/huggingface/swift-huggingface.git
+    revision: 4937896c2202083ddeb7af4396ab6be909c5b572
+  swift-transformers:
+    url: https://github.com/huggingface/swift-transformers.git
+    revision: 402a8a1105f52038b0949d9596981fc9e32bed17
+targets:
+  HootzGate0:
+    type: application
+    platform: iOS
+    deploymentTarget: "27.0"
+    sources:
+      - HootzGate0.swift
+      - CapturePartStore.swift
+      - CapturePartReader.swift
+      - AudioImportStore.swift
+      - AudioImportNormalizer.swift
+      - AudioImportFlowView.swift
+      - PartAudioRecorder.swift
+      - Gate1Sections.swift
+      - MeetingHistoryView.swift
+      - MemoryModels.swift
+      - MeetingMemories.swift
+      - BetaFixtures.swift
+      - CommitmentSpotter.swift
+      - CalendarEventSuggestion.swift
+      - DayRecap.swift
+      - ChatHistory.swift
+      - SearchDate.swift
+      - ExtractiveSummarizer.swift
+      - LexicalEmbedder.swift
+      - MeetingSummary.swift
+      - SpeechEngineSettings.swift
+      # Release foundations: device-owner privacy gate, the encrypted
+      # library archive service, and the Files-based passphrase backup /
+      # conservative merge-restore flow. All compile into the app.
+      - PrivacyGate.swift
+      - LibraryArchive.swift
+      - LibraryTransfer.swift
+      - PolyglotModelDownloader.swift
+      - PolyglotTranscriber.swift
+      - ModelMemoryArbiter.swift
+      - QwenAskModel.swift
+      - PopiDesign.swift
+      - HootzRootView.swift
+      - BetaMeetingView.swift
+      - BetaNotesView.swift
+      - BetaSearchView.swift
+      - BetaMemoriesView.swift
+      - MemorySearch.swift
+      - KnowledgeMapView.swift
+      # Recording Live Activity, app side. The attributes and intents files are
+      # the shared contract and are also compiled into HootzRecordingActivity.
+      - live-activity/RecordingActivityAttributes.swift
+      - live-activity/RecordingActivityIntents.swift
+      - live-activity/RecordingActivityPolicy.swift
+      - live-activity/RecordingActivityManager.swift
+      # App string catalog (English + Simplified Chinese). Explicitly a
+      # resource: Xcode's Compile Strings Catalog step turns it into the
+      # bundle's .lproj/Localizable.strings (or Localizable.loctable).
+      - path: Localizable.xcstrings
+        buildPhase: resources
+      # App-owned privacy manifest (UserDefaults CA92.1, file timestamp
+      # C617.1/3B52.1, disk space 85F4.1/E174.1, no tracking). Resource copied
+      # to the app bundle root; the widget extension does not use these APIs,
+      # so the manifest is not added to that target.
+      - path: PrivacyInfo.xcprivacy
+        buildPhase: resources
+      - Assets.xcassets
+    dependencies:
+      - package: MLXAudio
+        product: MLXAudioSTT
+      - package: MLXAudio
+        product: MLXAudioCore
+      - package: FluidAudio
+        product: FluidAudio
+      - package: mlx-swift-lm
+        product: MLXLLM
+      - package: mlx-swift-lm
+        product: MLXLMCommon
+      - package: mlx-swift-lm
+        product: MLXFoundationModels
+      - package: swift-huggingface
+        product: HuggingFace
+      - package: swift-transformers
+        product: Tokenizers
+      # Recording Live Activity widget extension, embedded at
+      # PlugIns/HootzRecordingActivity.appex. The build stays unsigned:
+      # codeSign: false keeps the copy phase from ad-hoc signing the nested
+      # extension; the device installer signs the whole bundle.
+      - target: HootzRecordingActivity
+        embed: true
+        codeSign: false
+    settings:
+      base:
+        PRODUCT_BUNDLE_IDENTIFIER: com.hootz.gate0probe
+        SWIFT_ACTIVE_COMPILATION_CONDITIONS: GATE1 MEETING_HISTORY PERSONAL_BETA HOOTZ_KNOWLEDGE_MAP HOOTZ_LIVE_ACTIVITY HOOTZ_PRIVACY
+        SWIFT_OPTIMIZATION_LEVEL: "-O"
+        SWIFT_VERSION: "5.0"
+        TARGETED_DEVICE_FAMILY: "1"
+        GENERATE_INFOPLIST_FILE: NO
+        INFOPLIST_FILE: Info.plist
+        CODE_SIGNING_ALLOWED: NO
+        ASSETCATALOG_COMPILER_APPICON_NAME: AppIcon
+        CURRENT_PROJECT_VERSION: "22"
+        MARKETING_VERSION: "1.0"
+  # Recording Live Activity widget extension (Lock Screen card + Dynamic
+  # Island). Pure WidgetKit/ActivityKit: no package dependencies, no model
+  # weights, no network. Shares RecordingActivityAttributes.swift and
+  # RecordingActivityIntents.swift verbatim with the app target so ActivityKit
+  # matches the activity type across the process boundary.
+  HootzRecordingActivity:
+    type: app-extension
+    platform: iOS
+    deploymentTarget: "27.0"
+    sources:
+      - live-activity/RecordingActivityAttributes.swift
+      - live-activity/RecordingActivityIntents.swift
+      - live-activity/RecordingActivityWidget.swift
+    settings:
+      base:
+        PRODUCT_BUNDLE_IDENTIFIER: com.hootz.gate0probe.recordingactivity
+        PRODUCT_NAME: HootzRecordingActivity
+        SWIFT_OPTIMIZATION_LEVEL: "-O"
+        SWIFT_VERSION: "5.0"
+        TARGETED_DEVICE_FAMILY: "1"
+        GENERATE_INFOPLIST_FILE: NO
+        INFOPLIST_FILE: live-activity/HootzRecordingActivityExtension-Info.plist
+        CODE_SIGNING_ALLOWED: NO
+        APPLICATION_EXTENSION_API_ONLY: YES
+        SKIP_INSTALL: YES
+        CURRENT_PROJECT_VERSION: "22"
+        MARKETING_VERSION: "1.0"

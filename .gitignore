@@ -1,0 +1,24 @@
+# Private founder history and build evidence — kept local, never published.
+docs/
+artifacts/
+opencode.json
+
+# Standalone feasibility experiments that reference the old rental build Mac.
+# Not part of the app build (project.yml does not reference them).
+prototype/local-speech/
+prototype/mlx-ios-feasibility/
+
+# Build scratch and products
+prototype/.hootz-build.*/
+prototype/.hootz-polyglot.*/
+prototype/hootz-polyglot-xcodebuild.*
+prototype/HootzGate0.xcodeproj/
+.cache/
+DerivedData/
+SourcePackages/
+.build/
+*.ipa
+*.app/
+*.xcresult/
+xcuserdata/
+.DS_Store
