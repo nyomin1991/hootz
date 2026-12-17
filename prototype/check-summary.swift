@@ -1117,6 +1117,27 @@ struct CheckSummary {
             chunk.contains { $0.id == "en-US:40" } && chunk.contains { $0.id == "en-US:41" }
         }, "no chunk crosses the silence")
 
+        let earlyGapMeeting = meeting([("en-US", (0..<120).map { index in
+            let seconds = index * 5 + (index >= 2 ? 900 : 0)
+            return "[\(seconds)s] Line \(index) discusses the launch plan and the supplier review in detail."
+        }.joined(separator: "\n"))])
+        let earlyGapChunks = MeetingSummarizer.chunks(for: earlyGapMeeting)
+        expect((earlyGapChunks.first?.count ?? 0) > 2,
+               "an early pause does not produce a two-line model request")
+        expect(earlyGapChunks.flatMap { $0 } == earlyGapMeeting.segments,
+               "avoiding early pauses still covers the full transcript in order")
+
+        let selected = SummaryEvidence.draftsFromSelectedLines(
+            [2, 2, 0, .min], segments: englishMeeting.segments
+        )
+        expect(selected.count == 1 && selected.first?.sourceNumber == 2,
+               "the excerpt selection discards invalid and repeated line numbers")
+        expect(selected.first?.quote == MeetingSummarizer.clamped(englishMeeting.segments[1].text)
+               && selected.first?.claim == selected.first?.quote,
+               "an excerpt is populated from the transcript without rewording")
+        expect(SummaryEvidence.draftsFromSelectedLines([1], segments: []).isEmpty,
+               "the excerpt selection handles an empty transcript")
+
         // MARK: Typed evidence map-reduce (Build 35)
 
         // Language resolution: auto plus both explicit overrides, single,

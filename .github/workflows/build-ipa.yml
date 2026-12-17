@@ -95,6 +95,15 @@ jobs:
           restore-keys: |
             deriveddata-${{ runner.os }}-
 
+      - name: Check summary chunking and evidence validation
+        run: |
+          xcrun swiftc -parse-as-library prototype/MeetingHistoryView.swift \
+            prototype/MemoryModels.swift prototype/MeetingMemories.swift \
+            prototype/MeetingSummary.swift prototype/ExtractiveSummarizer.swift \
+            prototype/CommitmentSpotter.swift prototype/check-summary.swift \
+            -o "$RUNNER_TEMP/hootz-check-summary"
+          "$RUNNER_TEMP/hootz-check-summary"
+
       - name: Build unsigned IPA (full post-build verification runs inside the script)
         run: bash prototype/build-polyglot-ipa.sh "$RUNNER_TEMP/artifacts" "$BUILD_NUMBER"
 
