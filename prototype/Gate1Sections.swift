@@ -7349,6 +7349,37 @@ final class SpeechProbe {
         try persist(updated)
     }
 
+    /// Persists an already-merged list of person references for one meeting.
+    /// The LLM produces the candidates and the deterministic union (speaker
+    /// names / mentioned signals) is applied by the caller in MeetingSummary;
+    /// this only writes the final list. An empty list is stored as nil.
+    func savePersonReferences(_ references: [PersonReference], for id: UUID) throws {
+        guard storageReady else { throw ProbeError("Local meeting storage is unavailable.") }
+        guard let index = store.meetings.firstIndex(where: { $0.id == id }) else {
+            throw ProbeError("That meeting is no longer available.")
+        }
+        var updated = store
+        updated.meetings[index].personReferences = references.isEmpty ? nil : references
+        try persist(updated)
+    }
+
+    /// Persists merged calendar-event suggestions, preserving any confirmed or
+    /// dismissed state already stored. The caller supplies the LLM proposal;
+    /// this reuses `EventSuggestionPlanner.plan` so a regeneration never
+    /// silently overwrites a founder's confirmation or dismissal.
+    func saveCalendarEventSuggestions(_ events: [CalendarEventSuggestion], for id: UUID) throws {
+        guard storageReady else { throw ProbeError("Local meeting storage is unavailable.") }
+        guard let index = store.meetings.firstIndex(where: { $0.id == id }) else {
+            throw ProbeError("That meeting is no longer available.")
+        }
+        let existing = store.meetings[index].calendarEventSuggestions ?? []
+        let merged = EventSuggestionPlanner.plan(existing: existing, proposed: events)
+        guard merged != existing else { return }
+        var updated = store
+        updated.meetings[index].calendarEventSuggestions = merged.isEmpty ? nil : merged
+        try persist(updated)
+    }
+
     // MARK: - Calendar-event suggestions (M7)
 
     /// Deterministic event candidates for one stored meeting. Runs on open (and

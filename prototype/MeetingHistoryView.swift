@@ -370,6 +370,10 @@ struct ProposedActionItem: Codable, Identifiable, Equatable, Sendable {
     var sourceText: String
     var owner: String? = nil
     var due: String? = nil
+    /// The person the work is owed to, when the cited line says so ("send it
+    /// to Priya"). Optional for the same backward compatibility as `owner`/
+    /// `due`: older stores decode unchanged and nil re-encodes with no key.
+    var owedTo: String? = nil
     var confirmed: Bool = false
     /// Mine / Others / Needs review (M3). Optional so stores saved by earlier
     /// builds decode unchanged and re-encode without the key; nil reads as

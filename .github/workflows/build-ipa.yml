@@ -100,7 +100,8 @@ jobs:
           xcrun swiftc -parse-as-library prototype/MeetingHistoryView.swift \
             prototype/MemoryModels.swift prototype/MeetingMemories.swift \
             prototype/MeetingSummary.swift prototype/ExtractiveSummarizer.swift \
-            prototype/CommitmentSpotter.swift prototype/check-summary.swift \
+            prototype/CommitmentSpotter.swift prototype/CalendarEventSuggestion.swift \
+            prototype/check-summary.swift \
             -o "$RUNNER_TEMP/hootz-check-summary"
           "$RUNNER_TEMP/hootz-check-summary"
 

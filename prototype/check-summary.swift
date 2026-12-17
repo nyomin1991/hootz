@@ -19,7 +19,8 @@ import Foundation
 //   xcrun swiftc -parse-as-library prototype/MeetingHistoryView.swift \
 //     prototype/MemoryModels.swift prototype/MeetingMemories.swift \
 //     prototype/MeetingSummary.swift prototype/ExtractiveSummarizer.swift \
-//     prototype/CommitmentSpotter.swift prototype/check-summary.swift \
+//     prototype/CommitmentSpotter.swift prototype/CalendarEventSuggestion.swift \
+//     prototype/check-summary.swift \
 //     -o /tmp/hootz-check-summary
 //   /tmp/hootz-check-summary
 
@@ -1155,6 +1156,38 @@ struct CheckSummary {
         expect(appleReducePrompt.lowercased().contains("overview")
             && appleReducePrompt.lowercased().contains("bullet"),
                "the Apple reduce prompt asks for a combined overview and bullets")
+
+        // Build 40: the unified chunk parser is tolerant and never exact-quote-checks.
+        let unifiedSegments = englishMeeting.segments
+        let unifiedReply = """
+        SUMMARY: The team kept the API and moved the launch.
+
+        A|1|send the deck|Alex||Friday
+        P|2|Sam|self
+        E|1|launch|next Tuesday|
+        M|3|interesting|Prefers async standups.
+        A|99|bogus|Nobody||Never
+        stray line with no tag
+        """
+        let unified = UnifiedExtraction.parse(unifiedReply, segments: unifiedSegments)
+        expect(unified.summary == "The team kept the API and moved the launch.",
+               "unified parser reads the SUMMARY paragraph verbatim")
+        expect(unified.actions.count == 1 && unified.actions[0].task == "send the deck"
+            && unified.actions[0].owner == "Alex" && unified.actions[0].owedTo.isEmpty
+            && unified.actions[0].due == "Friday",
+               "unified parser reads A fields positionally")
+        expect(unified.actions[0].sourceText == unifiedSegments[0].text
+            && unified.actions[0].globalIndex == 0,
+               "unified evidence is the verbatim source line, chunk-local number globalised")
+        expect(unified.people.count == 1 && unified.people[0].name == "Sam"
+            && unified.people[0].signal == "self",
+               "unified parser reads the self-introduced person")
+        expect(unified.events.count == 1 && unified.events[0].wording == "launch",
+               "unified parser reads a future event")
+        expect(unified.facts.count == 1 && unified.facts[0].fact == "Prefers async standups.",
+               "unified parser reads a durable fact")
+        expect(unified.rejectedLineCount == 1,
+               "an out-of-range source number is dropped and counted, never fatal")
 
         // MARK: Typed evidence map-reduce (Build 35)
 
