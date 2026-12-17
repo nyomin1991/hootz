@@ -3393,6 +3393,7 @@ private struct HootzSettingsView: View {
             }
         }
         .task { engineSettings.refreshPolyglotModelState() }
+        .task { engineSettings.refreshParakeetUltraModelState() }
         .task { engineSettings.refreshQwenModelState() }
         .task { _ = engineSettings.removeLegacy4BitModelIfPresent() }
         .task { await refreshStorage() }
@@ -3413,6 +3414,10 @@ private struct HootzSettingsView: View {
             // Progress ticks during a download would rescan the library on
             // every file; the section already renders live progress from the
             // state. Only terminal states need a fresh readiness snapshot.
+            if case .downloading = newState { return }
+            Task { await refreshReadiness() }
+        }
+        .onChange(of: engineSettings.parakeetUltraModelState) { _, newState in
             if case .downloading = newState { return }
             Task { await refreshReadiness() }
         }
@@ -3457,6 +3462,12 @@ private struct HootzSettingsView: View {
                 }
             }
 
+            Picker("Speaker turns backend", selection: diarizerEngineBinding) {
+                ForEach(SpeakerDiarizerEngine.allCases) { backend in
+                    Text(backend.displayName).tag(backend)
+                }
+            }
+
             Text(SpeechReadiness.recommendationText)
                 .font(.footnote)
                 .foregroundStyle(.secondary)
@@ -3468,6 +3479,8 @@ private struct HootzSettingsView: View {
 
             if engineSettings.engine == .polyglotLion {
                 polyglotControls
+            } else if engineSettings.engine == .parakeetUltra {
+                parakeetControls
             } else {
                 appleControls
             }
@@ -3553,6 +3566,16 @@ private struct HootzSettingsView: View {
                 note: item.note
             )
         }
+        if kind == .parakeetUltra,
+           case .downloading(let progress) = engineSettings.parakeetUltraModelState {
+            return SpeechEngineReadiness(
+                engine: kind,
+                state: .downloading(progress: progress),
+                compatibility: item.compatibility,
+                installedBytes: nil,
+                note: item.note
+            )
+        }
         return item
     }
 
@@ -3629,6 +3652,70 @@ private struct HootzSettingsView: View {
         }
     }
 
+    /// Controls for the Parakeet Ultra (FluidAudio ASR) engine, mirroring the
+    /// Polyglot-Lion surface. Nothing claims "installed" from memory.
+    private var parakeetControlState: SpeechEngineSettings.ParakeetUltraModelState {
+        if case .downloading = engineSettings.parakeetUltraModelState {
+            return engineSettings.parakeetUltraModelState
+        }
+        if SpeechEngineSettings.isParakeetUltraModelInstalled() { return .installed }
+        if case .failed(let message) = engineSettings.parakeetUltraModelState {
+            return .failed(message)
+        }
+        return .notDownloaded
+    }
+
+    @ViewBuilder
+    private var parakeetControls: some View {
+        switch parakeetControlState {
+        case .notDownloaded:
+            Button {
+                downloadParakeetUltra()
+            } label: {
+                Label("Download model", systemImage: "square.and.arrow.down")
+            }
+            Text("One download, verified by FluidAudio before Hootz uses it.")
+                .font(.caption)
+                .foregroundStyle(.secondary)
+        case .failed(let message):
+            Button {
+                downloadParakeetUltra()
+            } label: {
+                Label("Retry download", systemImage: "arrow.clockwise")
+            }
+            Text(message)
+                .font(.caption)
+                .foregroundStyle(HootzStateTone.danger)
+                .fixedSize(horizontal: false, vertical: true)
+        case .downloading(let progress):
+            ProgressView(value: progress)
+            Text("\(Int((min(max(progress, 0), 1) * 100).rounded(.down)))% downloaded")
+                .font(.caption)
+                .foregroundStyle(.secondary)
+            Button {
+                engineSettings.cancelParakeetUltraDownload()
+            } label: {
+                Label("Stop download", systemImage: "pause.circle")
+            }
+            Text("Stopping discards the partial download. Download again to retry; "
+                + "nothing is used until the model verifies.")
+                .font(.caption)
+                .foregroundStyle(.secondary)
+                .fixedSize(horizontal: false, vertical: true)
+        case .installed:
+            Button {
+                verifyParakeetUltraInstall()
+            } label: {
+                Label("Verify install", systemImage: "checkmark.seal")
+            }
+            Button(role: .destructive) {
+                removeParakeetUltraInstall()
+            } label: {
+                Label("Remove model from this iPhone", systemImage: "trash")
+            }
+        }
+    }
+
     /// Apple's assets are owned by iOS: download the selected language once
     /// online, then re-check the catalog. Size is not reported by iOS, so the
     /// row says "not reported" rather than inventing a number.
@@ -3669,6 +3756,13 @@ private struct HootzSettingsView: View {
         )
     }
 
+    private var diarizerEngineBinding: Binding<SpeakerDiarizerEngine> {
+        Binding(
+            get: { engineSettings.diarizerEngine },
+            set: { engineSettings.diarizerEngine = $0 }
+        )
+    }
+
     /// Apple's recognizer is per-language, so the language picker edits the
     /// same underlying engine choice.
     private var appleBinding: Binding<SpeechEngineKind> {
@@ -3702,6 +3796,33 @@ private struct HootzSettingsView: View {
         let removed = engineSettings.removePolyglotModel()
         readinessNote = removed
             ? "Model removed. Recording and search still work; Polyglot-Lion "
+                + "transcription waits until it is downloaded again."
+            : "No model files were found to remove."
+        Task { await refreshReadiness() }
+    }
+
+    private func downloadParakeetUltra() {
+        readinessNote = nil
+        Task {
+            await engineSettings.downloadParakeetUltraModel()
+            await refreshStorage()
+        }
+    }
+
+    private func verifyParakeetUltraInstall() {
+        Task {
+            let installed = await engineSettings.verifyParakeetUltraModel()
+            readinessNote = installed
+                ? "Checked: FluidAudio verified every Parakeet Ultra model component on this iPhone."
+                : "Verify failed: model files are missing or the wrong size. Remove the model, then download again."
+            await refreshReadiness()
+        }
+    }
+
+    private func removeParakeetUltraInstall() {
+        let removed = engineSettings.removeParakeetUltraModel()
+        readinessNote = removed
+            ? "Model removed. Recording and search still work; Parakeet Ultra "
                 + "transcription waits until it is downloaded again."
             : "No model files were found to remove."
         Task { await refreshReadiness() }

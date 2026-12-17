@@ -79,6 +79,7 @@ targets:
       - LibraryTransfer.swift
       - PolyglotModelDownloader.swift
       - PolyglotTranscriber.swift
+      - ParakeetUltraTranscriber.swift
       - ModelMemoryArbiter.swift
       - QwenAskModel.swift
       - PopiDesign.swift

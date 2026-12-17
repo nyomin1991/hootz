@@ -1,5 +1,8 @@
 import Foundation
 import Speech
+#if canImport(FluidAudio)
+import FluidAudio
+#endif
 
 /// Pinned metadata for the Polyglot-Lion 8bit model, mirrored from the exact
 /// Hugging Face revision `PolyglotModel.revision`
@@ -84,6 +87,7 @@ enum PolyglotModel {
 enum SpeechEngineKind: String, Codable, CaseIterable, Identifiable, Sendable {
     case appleEnglish
     case appleMandarin
+    case parakeetUltra
     case polyglotLion
 
     var id: String { rawValue }
@@ -91,7 +95,7 @@ enum SpeechEngineKind: String, Codable, CaseIterable, Identifiable, Sendable {
     var isApple: Bool {
         switch self {
         case .appleEnglish, .appleMandarin: true
-        case .polyglotLion: false
+        case .parakeetUltra, .polyglotLion: false
         }
     }
 
@@ -99,7 +103,29 @@ enum SpeechEngineKind: String, Codable, CaseIterable, Identifiable, Sendable {
         switch self {
         case .appleEnglish: "Apple · English"
         case .appleMandarin: "Apple · Mandarin"
+        case .parakeetUltra: "Parakeet Ultra"
         case .polyglotLion: "Polyglot-Lion"
+        }
+    }
+
+    /// The Parakeet Ultra on-device engine (distinct from the MLX/Polyglot
+    /// path kept for legacy recordings and user choice).
+    var isParakeetUltra: Bool { self == .parakeetUltra }
+}
+
+/// On-device speaker-diarization backend. FluidAudio's streaming
+/// `DiarizerManager` is the default; Nemotron-3 is the second option. Both
+/// produce anonymous `SpeakerSpan`s the transcript alignment already consumes.
+enum SpeakerDiarizerEngine: String, Codable, CaseIterable, Identifiable, Hashable, Sendable {
+    case fluidDiarizer
+    case nemotron3
+
+    var id: String { rawValue }
+
+    var displayName: String {
+        switch self {
+        case .fluidDiarizer: "FluidAudio Diarizer"
+        case .nemotron3: "Nemotron-3"
         }
     }
 }
@@ -181,6 +207,7 @@ struct SpeechEngineReadiness: Identifiable, Equatable, Sendable {
         switch engine {
         case .appleEnglish: "English"
         case .appleMandarin: "Mandarin"
+        case .parakeetUltra: "Parakeet Ultra"
         case .polyglotLion: "Polyglot-Lion"
         }
     }
@@ -222,7 +249,7 @@ enum SpeechReadiness {
         switch engine {
         case .appleEnglish: "en-US"
         case .appleMandarin: "zh-CN"
-        case .polyglotLion: nil
+        case .parakeetUltra, .polyglotLion: nil
         }
     }
 
@@ -380,6 +407,96 @@ enum SpeechReadiness {
                 + "on this iPhone yet."
         )
     }
+
+    /// Whether this build can actually decode with Parakeet Ultra. Mirrors the
+    /// `#if canImport(FluidAudio)` gate around the transcriber itself, so
+    /// readiness can never claim an engine the binary does not contain.
+    static var parakeetUltraIncludedInBuild: Bool {
+        #if canImport(FluidAudio)
+        true
+        #else
+        false
+        #endif
+    }
+
+    /// Real device gate: Parakeet Ultra runs on Apple Silicon devices with
+    /// iOS 17 or later. On anything else it is reported unsupported instead of
+    /// guessed.
+    static func parakeetUltraCompatibility() -> SpeechEngineReadiness.DeviceCompatibility {
+        #if canImport(FluidAudio)
+        if !SystemInfo.isAppleSilicon {
+            return .unsupported(reason: "Parakeet Ultra needs an Apple Silicon iPhone.")
+        }
+        if #available(iOS 17, *) {
+            return .supported
+        } else {
+            return .unsupported(reason: "Parakeet Ultra needs iOS 17 or later.")
+        }
+        #else
+        return .unsupported(reason: "this build doesn't include the Parakeet Ultra engine.")
+        #endif
+    }
+
+    /// Parakeet Ultra readiness. Disk truth (`AsrModels.modelsExist`) wins
+    /// over the in-memory state; a running download is reported as such. The
+    /// model's installed size comes from the C7 scan (`modelBytes`); FluidAudio
+    /// owns the cache, so no pinned download byte count is invented here.
+    static func parakeetUltra(
+        modelState: SpeechEngineSettings.ParakeetUltraModelState,
+        modelBytes: Int64,
+        usableFreeBytes: Int64?
+    ) -> SpeechEngineReadiness {
+        guard parakeetUltraIncludedInBuild else {
+            return SpeechEngineReadiness(
+                engine: .parakeetUltra,
+                state: .notAvailable(reason: "this build contains Apple speech only."),
+                compatibility: .unsupported(
+                    reason: "this build doesn't include the Parakeet Ultra engine."
+                ),
+                installedBytes: nil,
+                note: nil
+            )
+        }
+
+        let compatibility = parakeetUltraCompatibility()
+        let installed = SpeechEngineSettings.isParakeetUltraModelInstalled()
+        if installed {
+            return SpeechEngineReadiness(
+                engine: .parakeetUltra,
+                state: .ready,
+                compatibility: compatibility,
+                installedBytes: modelBytes > 0 ? modelBytes : nil,
+                note: nil
+            )
+        }
+
+        switch modelState {
+        case .downloading(let progress):
+            return SpeechEngineReadiness(
+                engine: .parakeetUltra,
+                state: .downloading(progress: progress),
+                compatibility: compatibility,
+                installedBytes: nil,
+                note: nil
+            )
+        case .failed(let message):
+            return SpeechEngineReadiness(
+                engine: .parakeetUltra,
+                state: .modelMissing(approximateBytes: nil),
+                compatibility: compatibility,
+                installedBytes: nil,
+                note: "Last attempt: \(message)"
+            )
+        case .notDownloaded, .installed:
+            return SpeechEngineReadiness(
+                engine: .parakeetUltra,
+                state: .modelMissing(approximateBytes: nil),
+                compatibility: compatibility,
+                installedBytes: nil,
+                note: nil
+            )
+        }
+    }
 }
 
 // MARK: - Build 37: Qwen3 check results
@@ -435,6 +552,10 @@ final class SpeechEngineSettings {
     /// — and `false` is Qwen3. On device only: no Private Cloud Compute is
     /// involved on either side of this choice.
     private static let prefersAppleIntelligenceKey = "hootz.prefersAppleIntelligence"
+    /// U3+: which on-device speaker-diarization backend to run. Persisted and
+    /// defaulted to FluidAudio's streaming Diarizer; Nemotron-3 is the second
+    /// option.
+    private static let diarizerEngineKey = "hootz.speakerDiarizerEngine"
     static let polyglotRepoID = PolyglotModel.repoID
     static let polyglotRevision = PolyglotModel.revision
     static let polyglotLegacy4BitDirectory = URL.applicationSupportDirectory
@@ -450,8 +571,35 @@ final class SpeechEngineSettings {
         PolyglotModel.isInstalled()
     }
 
+    /// FluidAudio's Parakeet Ultra cache directory (Application Support /
+    /// FluidAudio / Models / parakeet-ultra).
+    nonisolated static var parakeetUltraModelDirectory: URL {
+        #if canImport(FluidAudio)
+        AsrModels.defaultCacheDirectory(for: .ultra)
+        #else
+        URL.applicationSupportDirectory
+            .appending(path: "FluidAudio/Models/parakeet-ultra", directoryHint: .isDirectory)
+        #endif
+    }
+
+    /// Real installation check for the Parakeet Ultra transcriber: FluidAudio's
+    /// load-ready model-existence check, never a bare directory probe. Safe to
+    /// call from any executor.
+    nonisolated static func isParakeetUltraModelInstalled() -> Bool {
+        #if canImport(FluidAudio)
+        AsrModels.modelsExist(
+            at: AsrModels.defaultCacheDirectory(for: .ultra),
+            version: .ultra
+        )
+        #else
+        false
+        #endif
+    }
+
     private var engineBacking: SpeechEngineKind
     private var polyglotStateBacking: PolyglotModelState = .notDownloaded
+    private var parakeetUltraStateBacking: ParakeetUltraModelState = .notDownloaded
+    private var diarizerEngineBacking: SpeakerDiarizerEngine = .fluidDiarizer
     private var qwenSelectionBacking: QwenAskWeights
     private var qwenStateBacking: QwenModelState = .notDownloaded
     /// Build 37: the persisted answer-engine choice (see
@@ -463,7 +611,19 @@ final class SpeechEngineSettings {
         set { polyglotStateBacking = newValue }
     }
 
+    private(set) var parakeetUltraModelState: ParakeetUltraModelState {
+        get { parakeetUltraStateBacking }
+        set { parakeetUltraStateBacking = newValue }
+    }
+
     enum PolyglotModelState: Equatable {
+        case notDownloaded
+        case downloading(Double)
+        case installed
+        case failed(String)
+    }
+
+    enum ParakeetUltraModelState: Equatable {
         case notDownloaded
         case downloading(Double)
         case installed
@@ -481,9 +641,22 @@ final class SpeechEngineSettings {
 
     var engine: SpeechEngineKind { engineBacking }
 
+    /// The on-device speaker-diarization backend. Defaults to FluidAudio's
+    /// streaming Diarizer; Nemotron-3 is the second option. Persisted.
+    var diarizerEngine: SpeakerDiarizerEngine {
+        get { diarizerEngineBacking }
+        set {
+            guard newValue != diarizerEngineBacking else { return }
+            diarizerEngineBacking = newValue
+            UserDefaults.standard.set(newValue.rawValue, forKey: Self.diarizerEngineKey)
+        }
+    }
+
     private init() {
         engineBacking = SpeechEngineKind(rawValue: UserDefaults.standard.string(forKey: Self.engineKey) ?? "")
             ?? .appleEnglish
+        diarizerEngineBacking = UserDefaults.standard.string(forKey: Self.diarizerEngineKey)
+            .flatMap(SpeakerDiarizerEngine.init(rawValue:)) ?? .fluidDiarizer
         qwenSelectionBacking = UserDefaults.standard.string(forKey: Self.qwenModelKey)
             .flatMap(QwenAskWeights.init(rawValue:)) ?? .small
         // Absent (a fresh install, or a build that never wrote the key) means
@@ -520,7 +693,7 @@ final class SpeechEngineSettings {
         switch engineBacking {
         case .appleEnglish: "en-US"
         case .appleMandarin: "zh-CN"
-        case .polyglotLion: nil
+        case .parakeetUltra, .polyglotLion: nil
         }
     }
 
@@ -565,6 +738,115 @@ final class SpeechEngineSettings {
         guard FileManager.default.fileExists(atPath: Self.polyglotLegacy4BitDirectory.path) else { return false }
         try? FileManager.default.removeItem(at: Self.polyglotLegacy4BitDirectory)
         return true
+    }
+
+    // MARK: - Parakeet Ultra (FluidAudio ASR) install / verify / remove
+
+    func setParakeetUltraState(_ state: ParakeetUltraModelState) {
+        parakeetUltraModelState = state
+    }
+
+    func refreshParakeetUltraModelState() {
+        if case .downloading = parakeetUltraModelState { return }
+        parakeetUltraModelState = Self.isParakeetUltraModelInstalled() ? .installed : .notDownloaded
+    }
+
+    /// One Parakeet Ultra download attempt in flight; a second call is a no-op.
+    private var parakeetUltraDownloadTask: Task<Void, Never>?
+
+    /// True while a Parakeet Ultra download owns the state.
+    var parakeetUltraDownloadInProgress: Bool {
+        if case .downloading = parakeetUltraModelState { return true }
+        return parakeetUltraDownloadTask != nil
+    }
+
+    /// Downloads (or loads, when already cached) the Parakeet Ultra models via
+    /// FluidAudio. Progress is mapped onto the download state machine so the
+    /// Settings UI keeps its existing progress surface.
+    func downloadParakeetUltraModel() async {
+        guard parakeetUltraDownloadTask == nil else { return }
+        if Self.isParakeetUltraModelInstalled() {
+            parakeetUltraModelState = .installed
+            return
+        }
+        let task = Task { @MainActor in await self.performParakeetUltraInstall() }
+        parakeetUltraDownloadTask = task
+        await task.value
+        parakeetUltraDownloadTask = nil
+    }
+
+    func cancelParakeetUltraDownload() {
+        parakeetUltraDownloadTask?.cancel()
+    }
+
+    private func performParakeetUltraInstall() async {
+        #if canImport(FluidAudio)
+        parakeetUltraModelState = .downloading(0)
+        do {
+            _ = try await AsrModels.downloadAndLoad(
+                version: .ultra,
+                progressHandler: { progress in
+                    let fraction = min(max(progress.fractionCompleted, 0), 0.99)
+                    Task { @MainActor in
+                        self.parakeetUltraModelState = .downloading(fraction)
+                    }
+                }
+            )
+            parakeetUltraModelState = .installed
+        } catch {
+            if Task.isCancelled {
+                parakeetUltraModelState = .notDownloaded
+            } else {
+                parakeetUltraModelState = .failed(
+                    "Download stopped: \(error.localizedDescription)"
+                )
+            }
+        }
+        #else
+        parakeetUltraModelState = .failed(
+            "This build doesn't include the Parakeet Ultra engine."
+        )
+        #endif
+    }
+
+    /// U1 verify-after-install: FluidAudio's own model-validity check (loads
+    /// every model component on the CPU) instead of trusting an earlier state.
+    @discardableResult
+    func verifyParakeetUltraModel() async -> Bool {
+        #if canImport(FluidAudio)
+        if case .downloading = parakeetUltraModelState {
+            return Self.isParakeetUltraModelInstalled()
+        }
+        do {
+            let valid = try await AsrModels.isModelValid(version: .ultra)
+            parakeetUltraModelState = valid ? .installed : .failed(
+                "The Parakeet Ultra model files are missing or the wrong size. "
+                    + "Remove the model, then download it again."
+            )
+            return valid
+        } catch {
+            parakeetUltraModelState = .failed("Verify failed: \(error.localizedDescription)")
+            return false
+        }
+        #else
+        return false
+        #endif
+    }
+
+    /// U1 removal: deletes FluidAudio's Parakeet Ultra cache directory. The
+    /// engine choice is deliberately kept.
+    @discardableResult
+    func removeParakeetUltraModel() -> Bool {
+        let directory = Self.parakeetUltraModelDirectory
+        let files = FileManager.default
+        guard files.fileExists(atPath: directory.path) else { return false }
+        do {
+            try files.removeItem(at: directory)
+            parakeetUltraModelState = .notDownloaded
+            return true
+        } catch {
+            return false
+        }
     }
 
     // MARK: - On-device Qwen3

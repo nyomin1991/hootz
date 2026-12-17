@@ -1401,7 +1401,7 @@ final class SpeechProbe {
         switch engine {
         case .appleEnglish: [Locale(identifier: "en-US")]
         case .appleMandarin: [Locale(identifier: "zh-CN")]
-        case .polyglotLion: []
+        case .parakeetUltra, .polyglotLion: []
         }
     }
     private let directory = URL.applicationSupportDirectory.appending(path: "HootzSpeechProbe")
@@ -1445,6 +1445,16 @@ final class SpeechProbe {
     private var polyglotForeground = false
     private var liveDecodeRetryAfter = Date.distantPast
     private let polyglotLog = Logger(subsystem: "com.hootz.gate0probe", category: "polyglot-checkpoint")
+    #endif
+    #if canImport(FluidAudio)
+    /// Parakeet Ultra (FluidAudio ASR) on-device live engine, parallel to the
+    /// MLX/Polyglot path. Distinct task/fg/timer/log so both engines can stay
+    /// selectable without sharing live-decoding state.
+    private var parakeetCheckpointTimer: Timer?
+    private var parakeetTask: Task<Void, Never>?
+    private var parakeetForeground = false
+    private var parakeetLiveDecodeRetryAfter = Date.distantPast
+    private let parakeetLog = Logger(subsystem: "com.hootz.gate0probe", category: "parakeet-checkpoint")
     #endif
     private var recordingLimitMinutesBacking = SpeechProbe.storedRecordingLimitMinutes()
     private var recordingTimerEnabledBacking = SpeechProbe.storedRecordingTimerEnabled()
@@ -2259,10 +2269,17 @@ final class SpeechProbe {
     private var startingCapture = false
 
     var busy: Bool {
-        #if PERSONAL_BETA && canImport(MLXAudioSTT)
-        working || (!recording && polyglotTask != nil)
+        #if PERSONAL_BETA
+        var onDeviceTaskRunning = false
+        #if canImport(MLXAudioSTT)
+        onDeviceTaskRunning = onDeviceTaskRunning || (!recording && polyglotTask != nil)
+        #endif
+        #if canImport(FluidAudio)
+        onDeviceTaskRunning = onDeviceTaskRunning || (!recording && parakeetTask != nil)
+        #endif
+        return working || onDeviceTaskRunning
         #else
-        working
+        return working
         #endif
     }
     var status = "Ready."
@@ -2301,6 +2318,19 @@ final class SpeechProbe {
             Task { @MainActor in
                 guard let self, self.recording, !self.paused else { return }
                 self.schedulePolyglotTranscription()
+            }
+        }
+    }
+    #endif
+
+    #if PERSONAL_BETA && canImport(FluidAudio)
+    private func startParakeetCheckpointTimerIfNeeded() {
+        guard store.pending?.engine == .parakeetUltra else { return }
+        parakeetLiveDecodeRetryAfter = .distantPast
+        parakeetCheckpointTimer = Timer.scheduledTimer(withTimeInterval: 5, repeats: true) { [weak self] _ in
+            Task { @MainActor in
+                guard let self, self.recording, !self.paused else { return }
+                self.scheduleParakeetTranscription()
             }
         }
     }
@@ -4489,6 +4519,10 @@ final class SpeechProbe {
             return await processPolyglotImportJob(
                 jobID: jobID, claimID: claimID, prepared: prepared, recovery: recovery
             )
+        case .parakeetUltra:
+            return await processParakeetUltraImportJob(
+                jobID: jobID, claimID: claimID, prepared: prepared, recovery: recovery
+            )
         }
     }
 
@@ -4807,6 +4841,109 @@ final class SpeechProbe {
     }
     #endif
 
+    /// Parakeet Ultra imports: ≤25 s windows over the prepared parts, the same
+    /// cursor + stamped-line checkpoint contract as the Polyglot import path.
+    private func processParakeetUltraImportJob(
+        jobID: UUID,
+        claimID: UUID,
+        prepared: TranscriptionPreparedAudio,
+        recovery: CaptureRecovery
+    ) async -> ImportJobOutcome {
+        #if PERSONAL_BETA && canImport(FluidAudio)
+        guard SpeechEngineSettings.isParakeetUltraModelInstalled() else {
+            return failClaimedImportJob(
+                jobID: jobID, claimID: claimID, kind: .engineUnavailable,
+                message: "The Parakeet Ultra model is not downloaded. Download it in Settings, then retry this job.",
+                retryable: false
+            )
+        }
+        let reader: CapturePartReader
+        do {
+            reader = try CapturePartReader(recovery: recovery, includeInprogress: false)
+        } catch {
+            return failClaimedImportJob(
+                jobID: jobID, claimID: claimID, kind: .audioMissing,
+                message: "Prepared import audio could not be read: \(error.localizedDescription)",
+                retryable: false
+            )
+        }
+        let gate: @Sendable () async -> Bool = { [weak self] in
+            await self?.canRunImportParakeetWindow == true
+        }
+        while true {
+            guard canRunImportScheduler, parakeetTask == nil, !Task.isCancelled else {
+                return releaseImportClaim(jobID: jobID, claimID: claimID)
+            }
+            guard let current = currentTranscriptionJob(jobID), current.claimID == claimID else {
+                return .stale
+            }
+            let cursor = current.sampleCursor
+            guard cursor < prepared.totalFrames else { break }
+            let windowEnd = min(cursor + ParakeetUltraTranscriber.windowSampleLimit, prepared.totalFrames)
+            guard windowEnd > cursor else {
+                return failClaimedImportJob(
+                    jobID: jobID, claimID: claimID, kind: .transcriptionFailed,
+                    message: "The job's transcription cursor is invalid.", retryable: false
+                )
+            }
+            let started = Date()
+            let result: ParakeetUltraTranscriber.Result
+            do {
+                result = try await ParakeetUltraTranscriber.shared.transcribeWindow(
+                    partReader: reader, samples: cursor..<windowEnd, mayRun: gate)
+            } catch is CancellationError {
+                return releaseImportClaim(jobID: jobID, claimID: claimID)
+            } catch {
+                if Task.isCancelled || !canRunImportScheduler || parakeetTask != nil {
+                    return releaseImportClaim(jobID: jobID, claimID: claimID)
+                }
+                var kind: TranscriptionJobFailure.Kind = .transcriptionFailed
+                if let transcribeError = error as? ParakeetUltraTranscriber.TranscribeError,
+                   case .modelNotDownloaded = transcribeError {
+                    kind = .engineUnavailable
+                }
+                return failClaimedImportJob(
+                    jobID: jobID, claimID: claimID, kind: kind,
+                    message: error.localizedDescription, retryable: false
+                )
+            }
+            var newLines: [String] = []
+            for segment in result.segments {
+                let flat = segment.text.split(whereSeparator: \.isNewline)
+                    .map { String($0).trimmingCharacters(in: .whitespaces) }
+                    .filter { !$0.isEmpty }
+                    .joined(separator: " ")
+                guard !flat.isEmpty else { continue }
+                let start = CMTime(seconds: segment.startSeconds, preferredTimescale: 16_000)
+                let end = CMTime(seconds: segment.endSeconds, preferredTimescale: 16_000)
+                newLines.append(rangeStamp(for: CMTimeRange(start: start, end: end)) + flat)
+            }
+            do {
+                _ = try recordTranscriptionJobCheckpoint(
+                    jobID: jobID, claimID: claimID, sampleCursor: windowEnd,
+                    transcriptLines: newLines,
+                    processingSeconds: Date().timeIntervalSince(started)
+                )
+            } catch {
+                return .stale
+            }
+        }
+        return await promoteClaimedJob(jobID: jobID, claimID: claimID, recovery: recovery)
+        #else
+        return failClaimedImportJob(
+            jobID: jobID, claimID: claimID, kind: .engineUnavailable,
+            message: "The Parakeet Ultra engine is not included in this build; the job was kept for a build that includes it.",
+            retryable: false
+        )
+        #endif
+    }
+
+    #if PERSONAL_BETA && canImport(FluidAudio)
+    private var canRunImportParakeetWindow: Bool {
+        canRunImportScheduler && parakeetTask == nil
+    }
+    #endif
+
     private func importPromotionPasses(for job: TranscriptionJob) -> [MeetingTranscriptPass] {
         switch job.engine {
         case .appleEnglish, .appleMandarin:
@@ -4828,7 +4965,7 @@ final class SpeechProbe {
                     text: text
                 )
             }
-        case .polyglotLion:
+        case .polyglotLion, .parakeetUltra:
             return [MeetingTranscriptPass(
                 locale: "auto",
                 seconds: job.processingSeconds ?? 0,
@@ -5874,6 +6011,9 @@ final class SpeechProbe {
                 #if canImport(MLXAudioSTT)
                 startCheckpointTimerIfNeeded()
                 #endif
+                #if canImport(FluidAudio)
+                startParakeetCheckpointTimerIfNeeded()
+                #endif
                 #if HOOTZ_LIVE_ACTIVITY
                 liveActivityCaptureStarted()
                 #endif
@@ -5937,6 +6077,9 @@ final class SpeechProbe {
             #if PERSONAL_BETA && canImport(MLXAudioSTT)
             startCheckpointTimerIfNeeded()
             #endif
+            #if PERSONAL_BETA && canImport(FluidAudio)
+            startParakeetCheckpointTimerIfNeeded()
+            #endif
             #if HOOTZ_LIVE_ACTIVITY
             liveActivityCaptureStarted()
             #endif
@@ -5971,6 +6114,10 @@ final class SpeechProbe {
         #if canImport(MLXAudioSTT)
         checkpointTimer?.invalidate()
         checkpointTimer = nil
+        #endif
+        #if canImport(FluidAudio)
+        parakeetCheckpointTimer?.invalidate()
+        parakeetCheckpointTimer = nil
         #endif
         recorderEventBridge = nil
         #endif
@@ -6051,6 +6198,10 @@ final class SpeechProbe {
         checkpointTimer?.invalidate()
         checkpointTimer = nil
         #endif
+        #if PERSONAL_BETA && canImport(FluidAudio)
+        parakeetCheckpointTimer?.invalidate()
+        parakeetCheckpointTimer = nil
+        #endif
 
         var finalStatus = initialStatus
         if interrupted, finalStatus.state == .running {
@@ -6127,6 +6278,9 @@ final class SpeechProbe {
                 // audio the queue now owns.
                 #if PERSONAL_BETA && canImport(MLXAudioSTT)
                 polyglotTask?.cancel()
+                #endif
+                #if PERSONAL_BETA && canImport(FluidAudio)
+                parakeetTask?.cancel()
                 #endif
                 var parked: TranscriptionJob?
                 do {
@@ -6381,6 +6535,10 @@ final class SpeechProbe {
             checkpointTimer?.invalidate()
             checkpointTimer = nil
             #endif
+            #if canImport(FluidAudio)
+            parakeetCheckpointTimer?.invalidate()
+            parakeetCheckpointTimer = nil
+            #endif
             #if HOOTZ_LIVE_ACTIVITY
             liveActivityCapturePaused()
             #endif
@@ -6396,6 +6554,10 @@ final class SpeechProbe {
         // incomplete pause state.
         checkpointTimer?.invalidate()
         checkpointTimer = nil
+        #endif
+        #if canImport(FluidAudio)
+        parakeetCheckpointTimer?.invalidate()
+        parakeetCheckpointTimer = nil
         #endif
         #if HOOTZ_LIVE_ACTIVITY
         liveActivityCapturePaused()
@@ -6442,6 +6604,9 @@ final class SpeechProbe {
             #if canImport(MLXAudioSTT)
             startCheckpointTimerIfNeeded()
             #endif
+            #if canImport(FluidAudio)
+            startParakeetCheckpointTimerIfNeeded()
+            #endif
             #if HOOTZ_LIVE_ACTIVITY
             liveActivityCaptureResumed()
             #endif
@@ -6466,6 +6631,9 @@ final class SpeechProbe {
         paused = false
         #if canImport(MLXAudioSTT)
         startCheckpointTimerIfNeeded()
+        #endif
+        #if canImport(FluidAudio)
+        startParakeetCheckpointTimerIfNeeded()
         #endif
         #if HOOTZ_LIVE_ACTIVITY
         liveActivityCaptureResumed()
@@ -6574,6 +6742,12 @@ final class SpeechProbe {
             return
         }
         #endif
+        #if canImport(FluidAudio)
+        if pending.engine == .parakeetUltra {
+            scheduleParakeetTranscription()
+            return
+        }
+        #endif
         awaitingAutomaticTranscription = false
         // Name the engine this capture will actually run with: its frozen
         // engine, or — for a legacy nil-engine row — the exact setting
@@ -6594,6 +6768,10 @@ final class SpeechProbe {
         if !polyglotForeground { liveDecodeRetryAfter = .distantPast }
         polyglotForeground = true
         #endif
+        #if canImport(FluidAudio)
+        if !parakeetForeground { parakeetLiveDecodeRetryAfter = .distantPast }
+        parakeetForeground = true
+        #endif
         guard storageReady else { return }
         // C5: activation is the import scheduler's resume entry point —
         // it recovers abandoned claims and resumes durable checkpoints
@@ -6607,6 +6785,9 @@ final class SpeechProbe {
         if recording {
             #if canImport(MLXAudioSTT)
             schedulePolyglotTranscription()
+            #endif
+            #if canImport(FluidAudio)
+            scheduleParakeetTranscription()
             #endif
             return
         }
@@ -6623,7 +6804,8 @@ final class SpeechProbe {
             return
         }
         // Old nil-engine rows stay manual unless a deferred flag was set.
-        guard awaitingAutomaticTranscription || pending.engine == .polyglotLion else { return }
+        guard awaitingAutomaticTranscription || pending.engine == .polyglotLion
+            || pending.engine == .parakeetUltra else { return }
         do {
             if pending.usesPartStorage {
                 // C3: verify the durable parts by the persisted capture
@@ -6665,6 +6847,12 @@ final class SpeechProbe {
             return
         }
         #endif
+        #if canImport(FluidAudio)
+        if pending.engine == .parakeetUltra {
+            scheduleParakeetTranscription()
+            return
+        }
+        #endif
         scheduleAutomaticTranscription()
     }
 
@@ -6676,13 +6864,19 @@ final class SpeechProbe {
         polyglotForeground = false
         polyglotTask?.cancel()
         #endif
+        #if canImport(FluidAudio)
+        parakeetForeground = false
+        parakeetTask?.cancel()
+        parakeetCheckpointTimer?.invalidate()
+        parakeetCheckpointTimer = nil
+        #endif
         // C5: deactivation suspends import work cooperatively; the
         // claimed job is released without failure as the loop unwinds.
         importSchedulerForeground = false
         suspendImportScheduler()
     }
 
-    #if canImport(MLXAudioSTT)
+    #if canImport(MLXAudioSTT) || canImport(FluidAudio)
     private func availableAudioSampleCount() throws -> Int {
         let file = try AVAudioFile(forReading: audio)
         let format = file.fileFormat
@@ -6703,7 +6897,9 @@ final class SpeechProbe {
         }
         return try availableAudioSampleCount()
     }
+    #endif
 
+    #if canImport(MLXAudioSTT)
     private var canRunPolyglot: Bool {
         polyglotForeground && UIApplication.shared.applicationState == .active
     }
@@ -6849,6 +7045,136 @@ final class SpeechProbe {
             try persist(updated, meetingRowsChanged: false)
             if windowEnd == boundary {
                 polyglotLog.info("Transcript committed through sample \(windowEnd, privacy: .public); recording: \(self.recording, privacy: .public)")
+            }
+        }
+    }
+    #endif
+
+    #if canImport(FluidAudio)
+    private var canRunParakeet: Bool {
+        parakeetForeground && UIApplication.shared.applicationState == .active
+    }
+
+    private func scheduleParakeetTranscription() {
+        guard canRunParakeet, parakeetTask == nil, let pending = store.pending,
+            pending.engine == .parakeetUltra, !pending.transcriptSaved,
+            !paused,
+            !recording || Date() >= parakeetLiveDecodeRetryAfter else { return }
+        parakeetTask = Task { [weak self] in
+            guard let self else { return }
+            await self.runParakeetTranscription(pendingID: pending.id)
+            self.parakeetTask = nil
+            self.scheduleImportScheduler()
+            if Task.isCancelled {
+                self.scheduleParakeetTranscription()
+            }
+        }
+    }
+
+    private func runParakeetTranscription(pendingID: UUID) async {
+        let started = Date()
+        do {
+            if !recording {
+                let engineName = store.pending?.engine?.displayName
+                    ?? SpeechEngineKind.parakeetUltra.displayName
+                status = "Transcribing with \(engineName)…"
+            }
+            while true {
+                try await decodeParakeetWindows(pendingID: pendingID)
+                guard !recording else { return }
+                try Task.checkCancellation()
+                guard canRunParakeet, let pending = store.pending, pending.id == pendingID else { return }
+                guard (pending.transcribedSampleCount ?? 0) == (try availableCapturedFrames(for: pending)) else { continue }
+                let pass = MeetingTranscriptPass(
+                    locale: "auto", seconds: Date().timeIntervalSince(started),
+                    text: (pending.transcribedLines ?? []).joined(separator: "\n")
+                )
+                status = "Identifying speakers…"
+                let speakerRun = await speakerTurnRun(
+                    for: [pass],
+                    reader: try? frozenPartReader(for: pending)
+                ) { [weak self] fraction in
+                    self?.publishDiarizationProgress(fraction)
+                }
+                try saveTranscript([pass], pendingID: pendingID, speakerRun: speakerRun)
+                await ParakeetUltraTranscriber.shared.unload()
+                if let note = speakerRun.note { status = note }
+                return
+            }
+        } catch is CancellationError {
+            if !recording, currentTranscriptionJob(pendingID) == nil {
+                status = "Transcription will resume when you reopen Hootz."
+            }
+        } catch {
+            await ParakeetUltraTranscriber.shared.unload()
+            if currentTranscriptionJob(pendingID) == nil {
+                status = "Transcription incomplete; temporary audio was kept for retry. \(error.localizedDescription)"
+                parakeetLiveDecodeRetryAfter = Date().addingTimeInterval(60)
+            }
+        }
+    }
+
+    /// Same window/cursor/checkpoint contract as `decodePolyglotWindows`, but
+    /// driven by `ParakeetUltraTranscriber`.
+    private func decodeParakeetWindows(pendingID: UUID) async throws {
+        let gate: @Sendable () async -> Bool = { [weak self] in
+            await self?.canRunParakeet == true
+        }
+        while let pending = store.pending, pending.id == pendingID, !pending.transcriptSaved {
+            try Task.checkCancellation()
+            guard canRunParakeet else { throw CancellationError() }
+            let cursor = pending.transcribedSampleCount ?? 0
+            let partReader: CapturePartReader?
+            let available: Int
+            if pending.usesPartStorage {
+                let reader = try frozenPartReader(for: pending)
+                partReader = reader
+                available = reader.totalFrames
+            } else {
+                partReader = nil
+                available = try availableAudioSampleCount()
+            }
+            guard cursor >= 0, cursor <= available else {
+                throw ProbeError("Recorded audio is shorter than the saved transcription position.")
+            }
+            let boundary = recording
+                ? (available / Self.transcriptionSliceSampleCount) * Self.transcriptionSliceSampleCount
+                : available
+            guard cursor < boundary else { return }
+            let windowEnd = min(cursor + ParakeetUltraTranscriber.windowSampleLimit, boundary)
+            let result: ParakeetUltraTranscriber.Result
+            if let partReader {
+                result = try await ParakeetUltraTranscriber.shared.transcribeWindow(
+                    partReader: partReader, samples: cursor..<windowEnd, mayRun: gate)
+            } else {
+                result = try await ParakeetUltraTranscriber.shared.transcribeWindow(
+                    audioFile: audio, samples: cursor..<windowEnd, mayRun: gate)
+            }
+            try Task.checkCancellation()
+            guard canRunParakeet else { throw CancellationError() }
+            guard var pendingRow = store.pending, pendingRow.id == pendingID,
+                (pendingRow.transcribedSampleCount ?? 0) == cursor, !pendingRow.transcriptSaved else {
+                throw ProbeError("The pending recording changed during transcription.")
+            }
+            var updated = store
+            var lines = pendingRow.transcribedLines ?? []
+            for segment in result.segments {
+                let flat = segment.text.split(whereSeparator: \.isNewline)
+                    .map { String($0).trimmingCharacters(in: .whitespaces) }
+                    .filter { !$0.isEmpty }
+                    .joined(separator: " ")
+                guard !flat.isEmpty else { continue }
+                let start = CMTime(seconds: segment.startSeconds, preferredTimescale: 16_000)
+                let end = CMTime(seconds: segment.endSeconds, preferredTimescale: 16_000)
+                lines.append(rangeStamp(for: CMTimeRange(start: start, end: end)) + flat)
+            }
+            pendingRow.transcribedLines = lines
+            pendingRow.transcribedSampleCount = windowEnd
+            pendingRow.recordedSampleCount = max(available, pendingRow.recordedSampleCount ?? 0)
+            updated.pending = pendingRow
+            try persist(updated, meetingRowsChanged: false)
+            if windowEnd == boundary {
+                parakeetLog.info("Transcript committed through sample \(windowEnd, privacy: .public); recording: \(self.recording, privacy: .public)")
             }
         }
     }
@@ -7323,6 +7649,27 @@ final class SpeechProbe {
             #endif
             return
         }
+        if engine == .parakeetUltra {
+            #if PERSONAL_BETA && canImport(FluidAudio)
+            if pending.engine == nil {
+                // Legacy row without a frozen engine: record exactly the
+                // user's current choice, never a hard-coded engine.
+                var updated = store
+                updated.pending?.engine = engine
+                do {
+                    try persist(updated, meetingRowsChanged: false)
+                } catch {
+                    status = "Could not save transcription settings: \(error.localizedDescription)"
+                    return
+                }
+            }
+            scheduleParakeetTranscription()
+            await parakeetTask?.value
+            #else
+            status = "The Parakeet Ultra engine is not included in this build. Temporary audio was kept."
+            #endif
+            return
+        }
         working = true
         defer { working = false }
         #if PERSONAL_BETA
@@ -7514,6 +7861,7 @@ final class SpeechProbe {
         /// sees exactly one internal chunk and no audio is measured twice.
         static let chunkSeconds = 10.0
 
+        @MainActor
         static func run(
             reader: CapturePartReader,
             segments: [TranscriptSegment],
@@ -7536,55 +7884,124 @@ final class SpeechProbe {
             }
             #if canImport(FluidAudio)
             let totalFrames = reader.totalFrames
-            let chunkSeconds = Self.chunkSeconds
             let sampleRate = Int(CapturePartStore.sampleRate)
-            let chunkFrames = Int(chunkSeconds * CapturePartStore.sampleRate)
-            let task = Task.detached(priority: .utility) {
-                () -> Result<[SpeakerSpan], SpeakerDiarizationFailure> in
-                do {
-                    // Cached after the first download; a missing cache with no
-                    // network is an honest "no turns", never a fallback pass.
-                    if Task.isCancelled { return .failure(.cancelled) }
-                    let models = try await DiarizerModels.downloadIfNeeded()
-                    if Task.isCancelled { return .failure(.cancelled) }
-                    var config = DiarizerConfig.default
-                    config.chunkDuration = Float(chunkSeconds)
-                    config.chunkOverlap = 0
-                    let manager = DiarizerManager(config: config)
-                    manager.initialize(models: models)
-                    defer { manager.cleanup() }
-
-                    var spans: [SpeakerSpan] = []
-                    var frame = 0
-                    while frame < totalFrames {
+            let diarizerEngine = SpeechEngineSettings.shared.diarizerEngine
+            let task: Task<Result<[SpeakerSpan], SpeakerDiarizationFailure>, Never>
+            switch diarizerEngine {
+            case .fluidDiarizer:
+                let chunkSeconds = Self.chunkSeconds
+                let chunkFrames = Int(chunkSeconds * CapturePartStore.sampleRate)
+                task = Task.detached(priority: .utility) {
+                    () -> Result<[SpeakerSpan], SpeakerDiarizationFailure> in
+                    do {
+                        // Cached after the first download; a missing cache with no
+                        // network is an honest "no turns", never a fallback pass.
                         if Task.isCancelled { return .failure(.cancelled) }
-                        let end = min(frame + chunkFrames, totalFrames)
-                        let samples: [Float]
+                        let models = try await DiarizerModels.downloadIfNeeded()
+                        if Task.isCancelled { return .failure(.cancelled) }
+                        var config = DiarizerConfig.default
+                        config.chunkDuration = Float(chunkSeconds)
+                        config.chunkOverlap = 0
+                        let manager = DiarizerManager(config: config)
+                        manager.initialize(models: models)
+                        defer { manager.cleanup() }
+
+                        var spans: [SpeakerSpan] = []
+                        var frame = 0
+                        while frame < totalFrames {
+                            if Task.isCancelled { return .failure(.cancelled) }
+                            let end = min(frame + chunkFrames, totalFrames)
+                            let samples: [Float]
+                            do {
+                                samples = try reader.floatSamples(in: frame..<end)
+                            } catch {
+                                return .failure(.audioUnreadable)
+                            }
+                            let chunkStart = Double(frame) / Double(sampleRate)
+                            let chunkEnd = Double(end) / Double(sampleRate)
+                            do {
+                                let result = try manager.performCompleteDiarization(
+                                    samples, sampleRate: sampleRate, atTime: chunkStart
+                                )
+                                if Task.isCancelled { return .failure(.cancelled) }
+                                for segment in result.segments {
+                                    let key = segment.speakerId
+                                        .trimmingCharacters(in: .whitespacesAndNewlines)
+                                    guard !key.isEmpty else { continue }
+                                    let span = SpeakerSpan(
+                                        key: key,
+                                        start: Double(segment.startTimeSeconds),
+                                        end: Double(segment.endTimeSeconds)
+                                    )
+                                    // The manager's final chunk is zero-padded; keep
+                                    // every span inside the frames that really exist.
+                                    if let clamped = SpeakerSpanSanitizer.clamped(
+                                        span, start: chunkStart, end: chunkEnd
+                                    ) {
+                                        spans.append(clamped)
+                                    }
+                                }
+                            } catch {
+                                return .failure(.inferenceFailed)
+                            }
+                            frame = end
+                            // Honest progress after each real chunk. This is the
+                            // only signal the UI gets that a long acoustic pass is
+                            // advancing; it is never emitted for work that did not
+                            // happen, and it stops as soon as the loop stops.
+                            if let onProgress {
+                                let fraction = totalFrames > 0
+                                    ? Double(frame) / Double(totalFrames)
+                                    : 1
+                                await onProgress(min(1, max(0, fraction)))
+                            }
+                        }
+                        return .success(spans)
+                    } catch {
+                        return .failure(.modelUnavailable)
+                    }
+                }
+            case .nemotron3:
+                task = Task.detached(priority: .utility) {
+                    () -> Result<[SpeakerSpan], SpeakerDiarizationFailure> in
+                    do {
+                        // Cached after the first download; a missing cache with no
+                        // network is an honest "no turns", never a fallback pass.
+                        if Task.isCancelled { return .failure(.cancelled) }
+                        let config = Nemotron3Config.fast32
+                        let models = try await Nemotron3Models.loadFromHuggingFace(config: config)
+                        if Task.isCancelled { return .failure(.cancelled) }
+                        let diarizer = Nemotron3Diarizer(config: config, models: models)
+
+                        // Nemotron 3 processes the whole recording in one pass;
+                        // read the frozen timeline once and hand it to
+                        // `processComplete`.
+                        let audio: [Float]
                         do {
-                            samples = try reader.floatSamples(in: frame..<end)
+                            audio = try reader.floatSamples(in: 0..<totalFrames)
                         } catch {
                             return .failure(.audioUnreadable)
                         }
-                        let chunkStart = Double(frame) / Double(sampleRate)
-                        let chunkEnd = Double(end) / Double(sampleRate)
+                        if Task.isCancelled { return .failure(.cancelled) }
+
+                        let totalSeconds = Double(totalFrames) / Double(sampleRate)
+                        var spans: [SpeakerSpan] = []
                         do {
-                            let result = try manager.performCompleteDiarization(
-                                samples, sampleRate: sampleRate, atTime: chunkStart
+                            let (probabilities, frameCount) = try diarizer.processComplete(audio)
+                            let diarSegments = Nemotron3Diarizer.segments(
+                                probabilities: probabilities, frameCount: frameCount
                             )
-                            if Task.isCancelled { return .failure(.cancelled) }
-                            for segment in result.segments {
-                                let key = segment.speakerId
-                                    .trimmingCharacters(in: .whitespacesAndNewlines)
-                                guard !key.isEmpty else { continue }
+                            for segment in diarSegments {
                                 let span = SpeakerSpan(
-                                    key: key,
-                                    start: Double(segment.startTimeSeconds),
-                                    end: Double(segment.endTimeSeconds)
+                                    key: "speaker-\(segment.speakerIndex)",
+                                    start: Double(segment.startSeconds),
+                                    end: Double(segment.endSeconds)
                                 )
-                                // The manager's final chunk is zero-padded; keep
-                                // every span inside the frames that really exist.
+                                // `processComplete` trims to the audio's frame
+                                // count, but clamp anyway so no span ever runs
+                                // past the recording's real end.
                                 if let clamped = SpeakerSpanSanitizer.clamped(
-                                    span, start: chunkStart, end: chunkEnd
+                                    span, start: 0, end: totalSeconds
                                 ) {
                                     spans.append(clamped)
                                 }
@@ -7592,21 +8009,12 @@ final class SpeechProbe {
                         } catch {
                             return .failure(.inferenceFailed)
                         }
-                        frame = end
-                        // Honest progress after each real chunk. This is the
-                        // only signal the UI gets that a long acoustic pass is
-                        // advancing; it is never emitted for work that did not
-                        // happen, and it stops as soon as the loop stops.
-                        if let onProgress {
-                            let fraction = totalFrames > 0
-                                ? Double(frame) / Double(totalFrames)
-                                : 1
-                            await onProgress(min(1, max(0, fraction)))
-                        }
+                        if Task.isCancelled { return .failure(.cancelled) }
+                        if let onProgress { await onProgress(1) }
+                        return .success(spans)
+                    } catch {
+                        return .failure(.modelUnavailable)
                     }
-                    return .success(spans)
-                } catch {
-                    return .failure(.modelUnavailable)
                 }
             }
             // `Task.detached` does not inherit cancellation; forward it so a
@@ -7958,11 +8366,20 @@ final class SpeechProbe {
         // Any volume read error is surfaced through the report's nil fields,
         // never as a crash or a fake zero.
         let capacities = HootzStorageAccounting.volumeCapacities(for: libraryDirectory)
-        // One attribute pass for the optional on-device model, so Settings and
-        // the U1 readiness surface share the same number.
+        // One attribute pass for every on-device model directory, so Settings
+        // and the U1 readiness surface share the same number: Polyglot-Lion's
+        // cache, plus FluidAudio's Parakeet Ultra and Nemotron-3 caches.
+        let fluidModelsRoot = URL.applicationSupportDirectory
+            .appending(path: "FluidAudio/Models", directoryHint: .isDirectory)
         let modelBytes = HootzStorageAccounting.directoryUsage(
             at: PolyglotModel.modelDirectory
         ).byteCount
+            + HootzStorageAccounting.directoryUsage(
+                at: fluidModelsRoot.appending(path: "parakeet-ultra", directoryHint: .isDirectory)
+            ).byteCount
+            + HootzStorageAccounting.directoryUsage(
+                at: fluidModelsRoot.appending(path: "nemotron-3-diarization", directoryHint: .isDirectory)
+            ).byteCount
         return StorageAccountingReport(
             capturePartSources: scan.partSources,
             importUsages: scan.importUsages,
@@ -8039,6 +8456,12 @@ final class SpeechProbe {
             case .polyglotLion:
                 engines.append(SpeechReadiness.polyglot(
                     modelState: settings.polyglotModelState,
+                    modelBytes: storage.modelBytes,
+                    usableFreeBytes: storage.usableFreeBytes
+                ))
+            case .parakeetUltra:
+                engines.append(SpeechReadiness.parakeetUltra(
+                    modelState: settings.parakeetUltraModelState,
                     modelBytes: storage.modelBytes,
                     usableFreeBytes: storage.usableFreeBytes
                 ))
