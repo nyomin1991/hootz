@@ -26,9 +26,12 @@ citations to the exact transcript lines. English and Simplified Chinese.
    `HootzGate0-build<N>-unsigned.ipa` from the **Releases** page (the run
    summary and release notes carry the SHA-256).
 
-The workflow runs on GitHub's `xcode-27` arm64 macOS runner (Xcode 27.0,
-iPhoneOS 27.0 SDK) and executes the same `prototype/build-polyglot-ipa.sh`
-used for local Mac builds, including all post-build verification: compiled
+The workflow runs by default on Avrea's macOS 27 Apple M5 Max runner
+(`avrea-macos-27-16-vcpu`, billed to the $12/month free credit; the runner
+dropdown also offers an 8-vCPU size and GitHub's free `xcode-27` runner as a
+fallback). Either way it selects Xcode 27.0 / iPhoneOS 27.0 SDK and executes
+the same `prototype/build-polyglot-ipa.sh` used for local Mac builds,
+including all post-build verification: compiled
 app icon, Siri App Intents metadata, MLX Metal library, privacy manifest,
 localization resources, the embedded Live Activity extension, and the
 FluidAudio Diarizer-only trait check (no TTS/Nemo resources).

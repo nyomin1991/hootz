@@ -32,9 +32,12 @@ concurrency:
 jobs:
   build:
     name: HootzGate0 build ${{ inputs.build_number }} (Xcode 27, arm64)
-    # GitHub's arm64 macOS image with Xcode 27.0 / iPhoneOS 27.0 SDK.
-    # Standard runner: free minutes on this public repo.
-    runs-on: xcode-27
+    # Default: Avrea's macOS 27 M5 Max runner (16 vCPU / 48 GB), billed to
+    # the org's $12/month free credit. Fallback: GitHub's xcode-27 arm64
+    # image (free on this public repo, but slower and capacity-limited).
+    # Both carry Xcode 27.0 / iPhoneOS 27.0 SDK; the verify step below and
+    # build-polyglot-ipa.sh fail loudly if the toolchain ever drifts.
+    runs-on: ${{ inputs.runner }}
     timeout-minutes: 120
     env:
       BUILD_NUMBER: ${{ inputs.build_number }}
