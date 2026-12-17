@@ -67,11 +67,25 @@ jobs:
           brew install xcodegen
           xcodegen --version
 
+      - name: Use Git package pins on the Avrea runner
+        if: startsWith(inputs.runner, 'avrea-')
+        run: |
+          # This disposable runner preconfigures a registry which can resolve
+          # the two upstream MLX URLs as two copies of the same package.
+          defaults write com.apple.dt.Xcode IDEPackageDependencySCMToRegistryTransformation -string none
+          for config in \
+            "$HOME/Library/org.swift.swiftpm/configuration/registries.json" \
+            "$HOME/.swiftpm/configuration/registries.json"; do
+            if [ -f "$config" ]; then
+              mv "$config" "$config.hootz-disabled"
+            fi
+          done
+
       - name: Cache SwiftPM checkouts
         uses: actions/cache@v4
         with:
           path: .cache/SourcePackages
-          key: sourcepackages-${{ runner.os }}-${{ hashFiles('prototype/Package.resolved') }}
+          key: sourcepackages-git-${{ runner.os }}-${{ hashFiles('prototype/Package.resolved') }}
 
       - name: Cache DerivedData
         uses: actions/cache@v4
