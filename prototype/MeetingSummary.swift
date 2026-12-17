@@ -5379,9 +5379,8 @@ enum MeetingSummaryEngine {
                 await progress.report("The merge failed (\(issue.progressLabel)); the part notes are shown.")
             }
         }
-        let summary = reduced?.trimmingCharacters(in: .whitespacesAndNewlines).flatMap {
-            $0.isEmpty ? nil : $0
-        }
+        let trimmedReduced = reduced?.trimmingCharacters(in: .whitespacesAndNewlines)
+        let summary = (trimmedReduced?.isEmpty == false) ? trimmedReduced : nil
 
         // Deterministic merges for the four structured kinds (no model call).
         let now = Date()
@@ -6889,6 +6888,17 @@ extension SpeechProbe {
             return "Summarize skipped: that meeting is no longer stored."
         }
         if Task.isCancelled { return nil }
+
+        // Build 40: a manual "Summarize" runs the full unified pass so action
+        // items, people, events, and memories are extracted in the same
+        // chunk-by-chunk LLM run as the summary. The Qwen path stays
+        // summary-only below.
+        if manual {
+            let backend = await MeetingSummaryEngine.preferredBackend()
+            if backend.usesSystemModel {
+                return await analyzeMeeting(id, outputs: .all, onProgress: onProgress)
+            }
+        }
 
         // One engine for the whole run. Qwen3 keeps the shipped chunk budget;
         // Apple Intelligence is also bounded by the context window it reports.
