@@ -554,6 +554,12 @@ struct MeetingRecord: Codable, Identifiable, Sendable {
     /// defaulted so stores saved by earlier builds decode unchanged: a
     /// missing key becomes nil, and nil encodes back to no key.
     var summary: String? = nil
+    /// Cited transcript lines backing `summary` (Build 37.1). One entry per
+    /// summary bullet in occurrence order, so a reader can tap a bullet back
+    /// to exactly that line. Optional for the same backward compatibility as
+    /// `summary`: older stores decode to nil, and nil (or empty) re-encodes
+    /// with no key.
+    var summaryCitations: [Int]? = nil
     /// Cited, per-meeting action-item suggestions (Build 11). Optional the
     /// same way as `summary`: older stores decode to nil and re-encode with
     /// no key.

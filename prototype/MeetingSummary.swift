@@ -2542,72 +2542,28 @@ enum SummaryEvidence {
     }
 
     static func renderClaim(_ record: Record, language: PromptLanguage) -> String {
-        let text = MeetingSummarizer.collapsed(record.claim)
-        guard record.kind == .action else { return text }
-        var extras: [String] = []
-        if let owner = record.owner, !owner.isEmpty,
-           !text.lowercased().contains(owner.lowercased()) {
-            extras.append(language == .chinese ? "负责人：\(owner)" : "owner: \(owner)")
-        }
-        if let due = record.due, !due.isEmpty,
-           !text.lowercased().contains(due.lowercased()) {
-            extras.append(language == .chinese ? "截止：\(due)" : "due: \(due)")
-        }
-        guard !extras.isEmpty else { return text }
-        if language == .chinese {
-            return text + "（" + extras.joined(separator: "；") + "）"
-        }
-        return text + " (" + extras.joined(separator: "; ") + ")"
+        MeetingSummarizer.collapsed(record.claim)
     }
 
-    /// Deterministic render: outcome kind leads, remaining kinds are shown
-    /// under fixed labels in the resolved summary language, each kind in
-    /// occurrence order. A single-kind (short) summary is plain sentences.
+    /// Deterministic render: one bullet per record in occurrence order, each
+    /// the record's own words and nothing else — no outcome labels and no
+    /// owner/deadline annotation. Bullet *i* lines up with
+    /// `citedLineNumbers[i]`, so the reader can tap any bullet back to the
+    /// exact transcript line it came from.
     static func render(records: [Record], language: PromptLanguage) -> String {
         guard !records.isEmpty else { return "" }
-        let orderedKinds: [Kind] = [.decision, .action, .openQuestion, .proposal, .topic]
-        var grouped: [Kind: [Record]] = [:]
-        for record in records {
-            grouped[record.kind, default: []].append(record)
-        }
-        for kind in orderedKinds {
-            guard var list = grouped[kind] else { continue }
-            list.sort { lhs, rhs in
-                if lhs.occurrenceOrder != rhs.occurrenceOrder {
-                    return lhs.occurrenceOrder < rhs.occurrenceOrder
+        return records
+            .sorted {
+                if $0.occurrenceOrder != $1.occurrenceOrder {
+                    return $0.occurrenceOrder < $1.occurrenceOrder
                 }
-                if lhs.evidenceID != rhs.evidenceID {
-                    return lhs.evidenceID < rhs.evidenceID
+                if $0.evidenceID != $1.evidenceID {
+                    return $0.evidenceID < $1.evidenceID
                 }
-                return lhs.claim < rhs.claim
+                return $0.claim < $1.claim
             }
-            grouped[kind] = list
-        }
-        let activeKinds = orderedKinds.filter { kind in
-            if let list = grouped[kind] { return !list.isEmpty }
-            return false
-        }
-        guard let leadKind = activeKinds.first,
-              let leadList = grouped[leadKind],
-              let lead = leadList.first else { return "" }
-        if activeKinds.count == 1 {
-            return leadList
-                .map { renderClaim($0, language: language) }
-                .joined(separator: " ")
-        }
-        var parts: [String] = [renderClaim(lead, language: language)]
-        for kind in orderedKinds {
-            guard let list = grouped[kind], !list.isEmpty else { continue }
-            var remaining = list
-            if kind == leadKind { remaining.removeFirst() }
-            guard !remaining.isEmpty else { continue }
-            let label = sectionLabel(for: kind, language: language)
-            let body = remaining
-                .map { renderClaim($0, language: language) }
-                .joined(separator: " ")
-            parts.append(label + body)
-        }
-        return parts.joined(separator: " ")
+            .map { renderClaim($0, language: language) }
+            .joined(separator: "\n")
     }
 
     /// True when deterministic rendering of every canonical record already
@@ -6164,7 +6120,8 @@ extension SpeechProbe {
         do {
             try saveSummary(
                 isPartial ? StoredMeetingSummary.partial(attempt.coverage, body: summary) : summary,
-                for: id
+                for: id,
+                citations: attempt.citedLineNumbers
             )
         } catch {
             await progress.report("The summary could not be saved.")

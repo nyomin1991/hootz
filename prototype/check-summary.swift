@@ -1489,9 +1489,14 @@ struct CheckSummary {
             expect(!text.contains("Friday"), "Friday to Monday correction does not list Friday as final")
             expect(text.contains("The team decided to keep the public API."),
                    "deterministic render includes the decision")
-            expect(text.contains("Actions:") && text.contains("Open questions:")
-                && text.contains("Topics:"),
-                   "deterministic render groups outcome, actions, open questions, and topics")
+            let bullets = text.split(whereSeparator: \.isNewline)
+                .map { $0.trimmingCharacters(in: .whitespaces) }
+                .filter { !$0.isEmpty }
+            expect(bullets.contains("The team decided to keep the public API."),
+                   "deterministic render emits one bullet line per verified claim")
+            expect(!text.contains("Actions:") && !text.contains("Open questions:")
+                && !text.contains("Topics:"),
+                   "bullet render does not add outcome-section labels")
         } else {
             expect(false, "fallback reduction renders verified claims")
         }

@@ -131,7 +131,7 @@ struct BetaMeetingView: View {
             ScrollViewReader { scroll in
                 List {
                     documentHeader(for: meeting, scroll: scroll)
-                    passageSection(for: meeting)
+                    passageSection(for: meeting, scroll: scroll)
                     keyPointsSection(for: meeting, scroll: scroll)
                     actionItemsSection(for: meeting, lookup: lookup, scroll: scroll)
                     meetingSearchSection(for: meeting, lookup: lookup, scroll: scroll)
@@ -710,14 +710,11 @@ struct BetaMeetingView: View {
     /// runs the model. Build 37: while the generate action runs, its live
     /// chunk status sits directly beneath it, and the durable summarize
     /// diagnostic card stays beneath that (easy to find, never moved).
-    private func passageSection(for meeting: MeetingRecord) -> some View {
+    private func passageSection(for meeting: MeetingRecord, scroll: ScrollViewProxy) -> some View {
         Section {
             Group {
                 if let summary = meeting.displaySummary {
-                    Text(summary)
-                        .font(.body)
-                        .foregroundStyle(PopiStyle.ink)
-                        .textSelection(.enabled)
+                    summaryParagraph(for: meeting, summary: summary, scroll: scroll)
                     Text("Verify against the transcript.")
                         .font(.footnote)
                         .foregroundStyle(PopiStyle.secondaryInk)
@@ -771,6 +768,76 @@ struct BetaMeetingView: View {
                 anchor: .passage
             )
         }
+    }
+
+    /// Build 37.1: a generated summary is a bullet list. When the stored
+    /// citations line up with the bullets, each bullet is a tap that scrolls
+    /// back to exactly the transcript line it came from; otherwise (an older
+    /// summary, or a single-pass prose summary) the text is shown as-is.
+    private func summaryParagraph(for meeting: MeetingRecord, summary: String, scroll: ScrollViewProxy) -> some View {
+        let note = StoredMeetingSummary.isPartial(meeting.summary)
+            ? partialSummaryPrefix(in: summary)
+            : nil
+        let body = StoredMeetingSummary.body(of: summary) ?? summary
+        let lines = body
+            .split(whereSeparator: \.isNewline)
+            .map { $0.trimmingCharacters(in: .whitespaces) }
+            .filter { !$0.isEmpty }
+
+        return VStack(alignment: .leading, spacing: 8) {
+            if let note {
+                Text(note)
+                    .font(.footnote)
+                    .foregroundStyle(PopiStyle.secondaryInk)
+            }
+            if !lines.isEmpty, let citations = meeting.summaryCitations,
+               citations.count == lines.count {
+                ForEach(Array(lines.enumerated()), id: \.offset) { index, line in
+                    Button {
+                        if let segmentID = citationSegmentID(meeting: meeting, lineNumber: citations[index]) {
+                            reveal(segmentID, with: scroll)
+                        }
+                    } label: {
+                        HStack(alignment: .firstTextBaseline, spacing: 6) {
+                            Text("•")
+                                .foregroundStyle(PopiStyle.jade)
+                            Text(line)
+                                .font(.body)
+                                .foregroundStyle(PopiStyle.ink)
+                                .multilineTextAlignment(.leading)
+                                .textSelection(.enabled)
+                        }
+                    }
+                    .buttonStyle(.plain)
+                    .accessibilityHint("Scrolls to this line in the transcript")
+                }
+            } else {
+                Text(body)
+                    .font(.body)
+                    .foregroundStyle(PopiStyle.ink)
+                    .textSelection(.enabled)
+            }
+        }
+    }
+
+    /// The leading sentence of a partial summary ("Partial summary. …") for a
+    /// caption; nil when nothing is stored before the claim body.
+    private func partialSummaryPrefix(in stored: String) -> String? {
+        let trimmed = stored.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard StoredMeetingSummary.isPartial(trimmed),
+              let separator = trimmed.range(of: StoredMeetingSummary.paragraphSeparator) else {
+            return nil
+        }
+        let prefix = String(trimmed[..<separator.lowerBound]).trimmingCharacters(in: .whitespacesAndNewlines)
+        return prefix.isEmpty ? nil : prefix
+    }
+
+    /// The transcript segment for a 1-based cited line number (the position in
+    /// the meeting's time-ordered projection); nil when the number is stale.
+    private func citationSegmentID(meeting: MeetingRecord, lineNumber: Int) -> String? {
+        let ordered = MeetingSummarizer.timeOrderedSegments(for: meeting)
+        guard lineNumber > 0, lineNumber <= ordered.count else { return nil }
+        return ordered[lineNumber - 1].id
     }
 
     private func generateSummary() {

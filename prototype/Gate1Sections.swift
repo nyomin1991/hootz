@@ -5604,6 +5604,7 @@ final class SpeechProbe {
         // model summary never outlives the transcript it came from; the
         // meeting sheet falls back to the transcript.
         meeting.summary = nil
+        meeting.summaryCitations = nil
         // Unconfirmed proposals that cited the corrected line are
         // invalidated outright. Confirmed items are never silently
         // deleted: they stay stored, and the meeting detail flags their
@@ -6856,7 +6857,7 @@ final class SpeechProbe {
     /// Persists a generated meeting summary with the same atomic, protected
     /// write as the rest of the store. Never changes the saved title — the
     /// summary is shown as a header above the transcript.
-    func saveSummary(_ summary: String, for id: UUID) throws {
+    func saveSummary(_ summary: String, for id: UUID, citations: [Int]? = nil) throws {
         guard storageReady else { throw ProbeError("Local meeting storage is unavailable.") }
         let trimmed = summary.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !trimmed.isEmpty else { throw ProbeError("The generated summary is empty.") }
@@ -6865,6 +6866,7 @@ final class SpeechProbe {
         }
         var updated = store
         updated.meetings[index].summary = trimmed
+        updated.meetings[index].summaryCitations = citations?.isEmpty == false ? citations : nil
         try persist(updated)
     }
 
