@@ -2,12 +2,21 @@ import SwiftUI
 import UIKit
 
 enum PopiStyle {
-    static let canvas = adaptive(0xFAF9F6, 0x171918)
-    static let ink = adaptive(0x202422, 0xF3F3EE)
-    static let secondaryInk = adaptive(0x535D58, 0xB3BBB5)
-    static let jade = adaptive(0x126453, 0x83D8BA)
-    static let persimmon = color(0xFA582E)
-    static let rule = adaptive(0xDADDD5, 0x454D49)
+    static let canvas = adaptive(0xF2F3F9, 0x141625)
+    static let surface = adaptive(0xFFFFFF, 0x202438)
+    static let ink = adaptive(0x1C2039, 0xF5F5FE)
+    static let secondaryInk = adaptive(0x525970, 0xBDC3DE)
+    static let accent = adaptive(0x4744AA, 0xB7B8FF)
+    static let accentWash = adaptive(0xE5E6FA, 0x30335A)
+    static let onAccent = adaptive(0xFFFFFF, 0x181B39)
+    static let rule = adaptive(0xD8DAE8, 0x424960)
+    static let recording = adaptive(0xB22946, 0xFF8DA2)
+    static let success = adaptive(0x22664F, 0x8BDBB5)
+    static let warning = adaptive(0x8F4C15, 0xFFC58E)
+
+    // The prototype used these names across the app.
+    static let jade = accent
+    static let persimmon = adaptive(0xAE461F, 0xFFA78B)
 
     static func color(_ hex: UInt32) -> Color {
         Color(uiColor: rgb(hex))
@@ -26,6 +35,41 @@ enum PopiStyle {
             blue: CGFloat(hex & 255) / 255,
             alpha: 1
         )
+    }
+}
+
+struct HootzPageHeader: View {
+    let kicker: LocalizedStringKey
+    let title: LocalizedStringKey
+    var subtitle: LocalizedStringKey? = nil
+    let symbol: String
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 8) {
+            Label(kicker, systemImage: symbol)
+                .font(.caption.weight(.semibold))
+                .foregroundStyle(PopiStyle.accent)
+            Text(title)
+                .font(.system(.largeTitle, design: .serif, weight: .semibold))
+                .foregroundStyle(PopiStyle.ink)
+                .accessibilityAddTraits(.isHeader)
+            if let subtitle {
+                Text(subtitle)
+                    .font(.subheadline)
+                    .foregroundStyle(PopiStyle.secondaryInk)
+            }
+        }
+        .frame(maxWidth: .infinity, alignment: .leading)
+        .fixedSize(horizontal: false, vertical: true)
+    }
+}
+
+extension View {
+    func hootzPanel() -> some View {
+        let shape = RoundedRectangle(cornerRadius: 20)
+        return padding(16)
+            .background(PopiStyle.surface, in: shape)
+            .overlay { shape.strokeBorder(PopiStyle.rule).allowsHitTesting(false) }
     }
 }
 

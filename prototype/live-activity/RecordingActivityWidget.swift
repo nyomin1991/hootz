@@ -12,7 +12,7 @@
 //  ActivityKit-independent snapshot the views draw from, a ViewThatFits
 //  clockâ†’dot fallback where the compact island is too narrow, and expanded
 //  content margins so the leading text clears the camera. Branding is
-//  Hootz's own recorder-card language (teal-ink canvas, live red) and there
+//  Hootz's own recorder-card language (indigo canvas, live red) and there
 //  is no waveform flipbook, notice taxonomy, or per-status re-render â€” the
 //  Hootz card is a single, unchanging recording state.
 //
@@ -131,14 +131,14 @@ extension ActivityViewContext where Attributes == RecordingActivityAttributes {
 /// Midnight Graphite).
 enum RecordingPalette {
     /// Live recording red, matching the in-app card.
-    static let live = Color(red: 1.00, green: 0.33, blue: 0.30)
+    static let live = Color(red: 1.00, green: 0.55, blue: 0.64)
     /// Primary label on the dark card.
     static let label = Color.white.opacity(0.92)
     /// Muted caption on the dark card.
-    static let secondary = Color.white.opacity(0.55)
-    /// Teal-ink gradient, echoing the in-app recorder canvas.
-    static let canvasTop = Color(red: 0.06, green: 0.25, blue: 0.22)
-    static let canvasBottom = Color(red: 0.03, green: 0.11, blue: 0.10)
+    static let secondary = Color.white.opacity(0.72)
+    /// Indigo paper gradient, echoing the in-app recorder canvas.
+    static let canvasTop = Color(red: 0.19, green: 0.20, blue: 0.35)
+    static let canvasBottom = Color(red: 0.08, green: 0.09, blue: 0.15)
 }
 
 /// The Lock Screen / banner presentation: mic, live dot, status, elapsed
@@ -200,7 +200,7 @@ private struct LockScreenRecordingCard: View {
                     .font(.subheadline.weight(.bold))
                     .lineLimit(1)
                     .minimumScaleFactor(0.8)
-                    .frame(maxWidth: .infinity, minHeight: 38)
+                     .frame(maxWidth: .infinity, minHeight: 44)
                     .foregroundStyle(.white)
                     .background(RecordingPalette.stop, in: Capsule())
             }
@@ -239,5 +239,5 @@ private struct RecordingActionStyle: ButtonStyle {
 
 /// The muted crimson the in-app Stop action uses, paired with white text.
 private extension RecordingPalette {
-    static let stop = Color(red: 0.80, green: 0.22, blue: 0.19)
+    static let stop = Color(red: 0.70, green: 0.16, blue: 0.27)
 }

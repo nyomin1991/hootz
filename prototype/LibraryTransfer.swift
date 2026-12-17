@@ -672,6 +672,13 @@ struct LibraryTransferView: View {
 
     private var content: some View {
         Form {
+            HootzPageHeader(
+                kicker: "Data & Privacy",
+                title: "Backup & Restore",
+                symbol: "lock.doc"
+            )
+            .listRowBackground(Color.clear)
+
             Section {
                 Text("Backups are encrypted on this iPhone with your passphrase and saved through Files - for example to On My iPhone or iCloud Drive. This is not an Apple ID, passkey or synced-Keychain recovery service: Hootz does not store or sync the passphrase, and a forgotten passphrase cannot be recovered.")
                 Text("Included: meetings and transcripts, your edits, confirmed tasks, pins, folders and links, notes, memory facts, and historical Ask chats. Not included: raw audio, unfinished recordings or jobs, model weights, and app or device settings.")
@@ -679,6 +686,8 @@ struct LibraryTransferView: View {
             } header: {
                 Text("Before you start")
             }
+            .font(.subheadline)
+            .listRowBackground(PopiStyle.surface)
 
             Section {
                 SecureField("Passphrase", text: $passphrase)
@@ -697,6 +706,7 @@ struct LibraryTransferView: View {
             } footer: {
                 Text("Text-only backups are capped at \(LibraryTransferArchive.maximumPlaintextMegabytes) MB. Portability comes from the backup file plus this passphrase, not from an account.")
             }
+            .listRowBackground(PopiStyle.surface)
 
             Section {
                 Button {
@@ -717,6 +727,7 @@ struct LibraryTransferView: View {
             } footer: {
                 Text("Face ID or your device passcode is required before a backup is written or a restore is applied.")
             }
+            .listRowBackground(PopiStyle.surface)
 
             if let counts = pendingRestoreCounts {
                 Section {
@@ -759,10 +770,13 @@ struct LibraryTransferView: View {
             if let errorMessage {
                 Section {
                     Text(errorMessage)
-                        .foregroundStyle(.red)
+                        .foregroundStyle(PopiStyle.recording)
                 }
             }
         }
+        .scrollContentBackground(.hidden)
+        .background(PopiStyle.canvas)
+        .tint(PopiStyle.accent)
         .navigationTitle("Backup & Restore")
         .navigationBarTitleDisplayMode(.inline)
     }
@@ -775,7 +789,7 @@ struct LibraryTransferView: View {
             VStack(spacing: 12) {
                 Image(systemName: "lock.fill")
                     .font(.largeTitle)
-                    .foregroundStyle(.secondary)
+                    .foregroundStyle(PopiStyle.accent)
                 Text("Backup & Restore")
                     .font(.headline)
                 Text("Hidden while Hootz isn't active.")

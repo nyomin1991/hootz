@@ -65,6 +65,14 @@ struct AudioImportPreviewSheet: View {
     var body: some View {
         NavigationStack {
             List {
+                HootzPageHeader(
+                    kicker: "Archive",
+                    title: "Import Audio",
+                    symbol: "waveform"
+                )
+                .listRowBackground(Color.clear)
+                .listRowSeparator(.hidden)
+
                 if showsQueuedSummary {
                     queuedSection
                 } else if isStaging {
@@ -121,6 +129,7 @@ struct AudioImportPreviewSheet: View {
                 }
             }
             .padding(.vertical, 4)
+            .listRowBackground(PopiStyle.surface)
         } header: {
             Text("Importing")
         }
@@ -132,6 +141,7 @@ struct AudioImportPreviewSheet: View {
             Section {
                 ForEach(readyItems) { item in
                     previewRow(item)
+                        .listRowBackground(PopiStyle.surface)
                 }
             } header: {
                 Text("Review files")
@@ -147,7 +157,7 @@ struct AudioImportPreviewSheet: View {
                     queueSelectedItems()
                 } label: {
                     Label(queueButtonTitle, systemImage: "tray.and.arrow.down.fill")
-                        .frame(maxWidth: .infinity)
+                        .frame(maxWidth: .infinity, minHeight: 44)
                 }
                 .buttonStyle(.borderedProminent)
                 .disabled(isCommitting)
@@ -190,7 +200,7 @@ struct AudioImportPreviewSheet: View {
                 systemImage: "checkmark.circle.fill"
             )
             .font(.headline)
-            .foregroundStyle(PopiStyle.jade)
+            .foregroundStyle(PopiStyle.success)
 
             Text(
                 "Stored on this iPhone and queued for transcription; "
@@ -216,7 +226,7 @@ struct AudioImportPreviewSheet: View {
                 finishAfterQueueing()
             } label: {
                 Text("Done")
-                    .frame(maxWidth: .infinity)
+                    .frame(maxWidth: .infinity, minHeight: 44)
             }
             .buttonStyle(.borderedProminent)
         } header: {
@@ -232,7 +242,7 @@ struct AudioImportPreviewSheet: View {
             ForEach(rows) { row in
                 HStack(alignment: .top, spacing: 8) {
                     Image(systemName: "exclamationmark.circle.fill")
-                        .foregroundStyle(.red)
+                        .foregroundStyle(PopiStyle.warning)
                         .accessibilityHidden(true)
 
                     VStack(alignment: .leading, spacing: 2) {

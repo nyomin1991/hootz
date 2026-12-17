@@ -1,7 +1,7 @@
 name: Build unsigned IPA
 
 # Manual beta builds: Actions -> "Build unsigned IPA" -> Run workflow,
-# enter the CFBundleVersion (e.g. 37). Produces the same unsigned IPA as
+# enter the CFBundleVersion (e.g. 41). Produces the same unsigned IPA as
 # `bash prototype/build-polyglot-ipa.sh artifacts <N>` on a Mac with
 # Xcode 27, publishes it as a GitHub Release asset for Sideloadly.
 
@@ -11,7 +11,7 @@ on:
       build_number:
         description: "CFBundleVersion for this beta build (10-9999)"
         required: true
-        default: "37"
+        default: "41"
         type: string
       runner:
         description: "Avrea M5 Max (uses the $12/mo free credit) or GitHub hosted (free, slower)"
@@ -119,16 +119,20 @@ jobs:
             fi
           done
 
-      - name: Record SHA-256
+      - name: Record version and SHA-256
         id: sha
         run: |
           ipa="$RUNNER_TEMP/artifacts/HootzGate0-build${BUILD_NUMBER}-unsigned.ipa"
+          app_info="$RUNNER_TEMP/hootz-app-version.plist"
+          unzip -p "$ipa" Payload/HootzGate0.app/Info.plist > "$app_info"
+          version="$(/usr/bin/plutil -extract CFBundleShortVersionString raw "$app_info")"
           sha="$(shasum -a 256 "$ipa" | awk '{print $1}')"
           size="$(stat -f%z "$ipa")"
+          echo "version=$version" >> "$GITHUB_OUTPUT"
           echo "sha256=$sha" >> "$GITHUB_OUTPUT"
           echo "size=$size" >> "$GITHUB_OUTPUT"
           {
-            echo "### HootzGate0 build ${BUILD_NUMBER}"
+            echo "### Hootz $version (build ${BUILD_NUMBER})"
             echo ""
             echo "- SHA-256: \`$sha\`"
             echo "- Size: $size bytes"
@@ -146,9 +150,9 @@ jobs:
         with:
           tag_name: build-${{ inputs.build_number }}
           target_commitish: ${{ github.sha }}
-          name: Build ${{ inputs.build_number }}
+          name: Hootz ${{ steps.sha.outputs.version }} (build ${{ inputs.build_number }})
           body: |
-            Unsigned HootzGate0 build ${{ inputs.build_number }} (iOS 27.0+, arm64).
+            Unsigned Hootz ${{ steps.sha.outputs.version }}, build ${{ inputs.build_number }} (iOS 27.0+, arm64).
 
             Install with Sideloadly using the same signing identity as the
             previous beta so the app updates in place and keeps its data.

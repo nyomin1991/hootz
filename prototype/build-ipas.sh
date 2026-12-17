@@ -252,6 +252,7 @@ configure_plist() {
     local number="$1"
     cp "$source_dir/Info.plist" "$app/Info.plist"
     /usr/bin/plutil -replace CFBundleVersion -string "$number" "$app/Info.plist"
+    /usr/bin/plutil -replace CFBundleShortVersionString -string "${MARKETING_VERSION:-1.0}" "$app/Info.plist"
     if [[ "$number" -ge 4 ]]; then
         /usr/bin/plutil -replace NSMicrophoneUsageDescription -string \
             "Hootz needs microphone access to record meetings you start and transcribe them on this iPhone." "$app/Info.plist"

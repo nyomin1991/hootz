@@ -41,6 +41,13 @@
 //  * The layout is deterministic (radial rings, no force simulation) and the
 //    initial view fits the viewport, so identical data renders identically.
 //
+//  Build 40 (presentation only): the map joins the indigo field notebook —
+//  shared page header, paper composer-style controls, canvas page, and node
+//  tones drawn from the shared palette (notes on the accent wash with the
+//  indigo icon, meetings on paper with ink icons, focus ring in the
+//  accent). The projection, suggestion engine, layout math, callbacks and
+//  self-checks are untouched; rendering still never writes links.
+//
 //  Parent integration contract (the Graph tab passes live probe data):
 //
 //      KnowledgeMapView(
@@ -831,12 +838,13 @@ struct KnowledgeMapView: View {
                 emptyState
             } else {
                 VStack(spacing: 10) {
+                    pageHeader
                     controls
                     content
                     if let footnote, mode == .graph {
                         Text(footnote)
                             .font(.caption2)
-                            .foregroundStyle(.secondary)
+                            .foregroundStyle(PopiStyle.secondaryInk)
                             .fixedSize(horizontal: false, vertical: true)
                             .frame(maxWidth: .infinity, alignment: .leading)
                     }
@@ -846,9 +854,22 @@ struct KnowledgeMapView: View {
                 .padding(.bottom, 8)
             }
         }
+        .background(PopiStyle.canvas)
+        .navigationBarTitleDisplayMode(.inline)
         .task(id: request) {
             if currentProjection == nil { await loadProjection(request) }
         }
+    }
+
+    /// Shared page heading; the parent's navigation bar keeps the short
+    /// "Map" title inline above it.
+    private var pageHeader: some View {
+        HootzPageHeader(
+            kicker: "Library tools",
+            title: "Knowledge map",
+            subtitle: "The links saved in your notes and meetings, around one focus record.",
+            symbol: "point.3.connected.trianglepath.dotted"
+        )
     }
 
     private var controls: some View {
@@ -881,16 +902,17 @@ struct KnowledgeMapView: View {
         } label: {
             HStack(spacing: 8) {
                 Label("Focus", systemImage: "scope")
+                    .foregroundStyle(PopiStyle.ink)
                 Spacer(minLength: 8)
                 Text(effectiveRootNode?.title ?? "None")
-                    .foregroundStyle(.secondary)
+                    .foregroundStyle(PopiStyle.secondaryInk)
                     .lineLimit(1)
             }
             .frame(minHeight: 44)
             .padding(.horizontal, 12)
             .overlay {
                 RoundedRectangle(cornerRadius: 10, style: .continuous)
-                    .strokeBorder(.secondary.opacity(0.25))
+                    .strokeBorder(PopiStyle.rule)
             }
         }
         .accessibilityLabel("Focus record: \(effectiveRootNode?.title ?? "none")")
@@ -1265,6 +1287,10 @@ private struct KnowledgeNodeButton: View {
         node.id.kind == .note ? KnowledgeMapTheme.noteFill : KnowledgeMapTheme.meetingFill
     }
 
+    private var iconColor: Color {
+        node.id.kind == .note ? KnowledgeMapTheme.noteIcon : KnowledgeMapTheme.meetingIcon
+    }
+
     var body: some View {
         Button(action: action) {
             VStack(spacing: 3) {
@@ -1277,9 +1303,16 @@ private struct KnowledgeNodeButton: View {
                     Circle()
                         .fill(fill)
                         .frame(width: diameter, height: diameter)
+                    if node.id.kind == .meeting {
+                        // Paper circles keep a quiet stroke so they read
+                        // against the page.
+                        Circle()
+                            .strokeBorder(KnowledgeMapTheme.nodeStroke, lineWidth: 1)
+                            .frame(width: diameter, height: diameter)
+                    }
                     Image(systemName: node.id.systemImage)
                         .font(.system(size: max(diameter * 0.38, 9), weight: .semibold))
-                        .foregroundStyle(.white)
+                        .foregroundStyle(iconColor)
                         .accessibilityHidden(true)
                 }
                 Text(node.title)
@@ -1287,7 +1320,7 @@ private struct KnowledgeNodeButton: View {
                     .lineLimit(1)
                     .minimumScaleFactor(0.6)
                     .frame(width: 92)
-                    .foregroundStyle(.primary)
+                    .foregroundStyle(PopiStyle.ink)
             }
             .frame(minWidth: 44, minHeight: 44)
             .contentShape(Rectangle())
@@ -1351,9 +1384,12 @@ private struct KnowledgeMapListView: View {
                             onConfirm: { onConfirmSuggestion(suggestion) },
                             onDismiss: { onDismissSuggestion(suggestion) }
                         )
+                        .listRowBackground(PopiStyle.canvas)
+                        .listRowSeparator(.hidden)
+                        .listRowInsets(EdgeInsets(top: 4, leading: 8, bottom: 4, trailing: 8))
                     }
                 } header: {
-                    Text("Suggested Links (\(suggestions.count))")
+                    sectionTitle("Suggested Links (\(suggestions.count))")
                 } footer: {
                     Text(
                         "Derived on-device from shared distinctive terms in stored "
@@ -1374,9 +1410,10 @@ private struct KnowledgeMapListView: View {
                             onOpen: { onOpen(node.id) },
                             onFocus: { onFocus(node.id) }
                         )
+                        .listRowBackground(PopiStyle.canvas)
                     }
                 } header: {
-                    Text("Around \(neighborhood.rootTitle)")
+                    sectionTitle("Around \(neighborhood.rootTitle)")
                 } footer: {
                     Text(
                         "Records within two stored links of the focus, nearest "
@@ -1393,9 +1430,10 @@ private struct KnowledgeMapListView: View {
                         onOpen: { onOpen(node.id) },
                         onFocus: { onFocus(node.id) }
                     )
+                    .listRowBackground(PopiStyle.canvas)
                 }
             } header: {
-                Text("Other Records (\(outsideNodes.count))")
+                sectionTitle("Other Records (\(outsideNodes.count))")
             } footer: {
                 Text(
                     "Every stored note and meeting stays in this list, even "
@@ -1404,10 +1442,16 @@ private struct KnowledgeMapListView: View {
                 )
             }
         }
-        #if os(iOS)
-            .listStyle(.insetGrouped)
-        #endif
-        .scrollContentBackground(.visible)
+        .listStyle(.plain)
+        .scrollContentBackground(.hidden)
+        .background(PopiStyle.canvas)
+    }
+
+    private func sectionTitle(_ title: String) -> some View {
+        Text(title)
+            .font(.footnote.weight(.semibold))
+            .foregroundStyle(PopiStyle.secondaryInk)
+            .textCase(nil)
     }
 }
 
@@ -1429,7 +1473,7 @@ private struct KnowledgeSuggestionRow: View {
         VStack(alignment: .leading, spacing: 8) {
             Label("Suggested link", systemImage: "sparkles")
                 .font(.caption.weight(.semibold))
-                .foregroundStyle(.secondary)
+                .foregroundStyle(PopiStyle.secondaryInk)
 
             recordLine(suggestion.first)
             snippetLine(suggestion.first.snippet)
@@ -1438,7 +1482,7 @@ private struct KnowledgeSuggestionRow: View {
 
             Text("Shared terms: \(suggestion.sharedTerms.joined(separator: ", "))")
                 .font(.caption)
-                .foregroundStyle(.secondary)
+                .foregroundStyle(PopiStyle.secondaryInk)
                 .fixedSize(horizontal: false, vertical: true)
 
             HStack(spacing: 12) {
@@ -1446,7 +1490,7 @@ private struct KnowledgeSuggestionRow: View {
                     onConfirm()
                 }
                 .buttonStyle(.borderedProminent)
-                .tint(KnowledgeMapTheme.noteFill)
+                .tint(PopiStyle.jade)
 
                 Button("Dismiss", role: .destructive) {
                     onDismiss()
@@ -1455,7 +1499,8 @@ private struct KnowledgeSuggestionRow: View {
             }
             .font(.caption)
         }
-        .padding(.vertical, 4)
+        .frame(maxWidth: .infinity, alignment: .leading)
+        .hootzPanel()
         .accessibilityElement(children: .contain)
         .accessibilityLabel(
             "Suggested link between \(suggestion.first.id.kindName) "
@@ -1471,13 +1516,14 @@ private struct KnowledgeSuggestionRow: View {
                 .font(.subheadline.weight(.medium))
                 .foregroundStyle(
                     record.id.kind == .note
-                        ? KnowledgeMapTheme.noteFill
-                        : KnowledgeMapTheme.meetingFill
+                        ? KnowledgeMapTheme.noteIcon
+                        : KnowledgeMapTheme.meetingIcon
                 )
                 .frame(width: 24)
                 .accessibilityHidden(true)
             Text("\(record.id.kindName): \(record.title)")
                 .font(.subheadline.weight(.semibold))
+                .foregroundStyle(PopiStyle.ink)
                 .lineLimit(2)
         }
         .accessibilityElement(children: .combine)
@@ -1487,7 +1533,7 @@ private struct KnowledgeSuggestionRow: View {
         Text("“\(snippet)”")
             .font(.caption2)
             .italic()
-            .foregroundStyle(.secondary)
+            .foregroundStyle(PopiStyle.secondaryInk)
             .lineLimit(2)
             .padding(.leading, 31)
     }
@@ -1501,8 +1547,8 @@ private struct KnowledgeRecordRow: View {
     let onOpen: () -> Void
     let onFocus: () -> Void
 
-    private var fill: Color {
-        node.id.kind == .note ? KnowledgeMapTheme.noteFill : KnowledgeMapTheme.meetingFill
+    private var iconColor: Color {
+        node.id.kind == .note ? KnowledgeMapTheme.noteIcon : KnowledgeMapTheme.meetingIcon
     }
 
     var body: some View {
@@ -1511,18 +1557,18 @@ private struct KnowledgeRecordRow: View {
                 HStack(spacing: 10) {
                     Image(systemName: node.id.systemImage)
                         .font(.body.weight(.medium))
-                        .foregroundStyle(fill)
+                        .foregroundStyle(iconColor)
                         .frame(width: 26)
                         .accessibilityHidden(true)
                     VStack(alignment: .leading, spacing: 2) {
                         Text(node.title)
                             .font(.subheadline.weight(.semibold))
                             .lineLimit(2)
-                            .foregroundStyle(.primary)
+                            .foregroundStyle(PopiStyle.ink)
                             .multilineTextAlignment(.leading)
                         Text(metaLine)
                             .font(.caption)
-                            .foregroundStyle(.secondary)
+                            .foregroundStyle(PopiStyle.secondaryInk)
                     }
                 }
             }
@@ -1535,6 +1581,8 @@ private struct KnowledgeRecordRow: View {
             if !isRoot {
                 Button(action: onFocus) {
                     Image(systemName: "scope")
+                        .frame(minWidth: 44, minHeight: 44)
+                        .contentShape(Rectangle())
                 }
                 .buttonStyle(.borderless)
                 .accessibilityLabel("Focus the map on \(node.title)")
@@ -1574,19 +1622,27 @@ private struct KnowledgeRecordRow: View {
 
 // MARK: - Theme
 
-/// Fixed, restrained tones for the map (self-contained: this file cannot
-/// reach HootzRootView's private palette and must not duplicate it).
+/// The map's tones, drawn from the shared indigo field-notebook palette:
+/// notes sit on the accent wash with the indigo icon, meetings on paper with
+/// ink icons, and the focus node carries the accent ring. Using the shared
+/// tokens keeps the map from inventing its own colors.
 private enum KnowledgeMapTheme {
-    /// Jade for notes.
-    static let noteFill = Color(red: 0.16, green: 0.55, blue: 0.44)
-    /// Deep teal for meetings.
-    static let meetingFill = Color(red: 0.07, green: 0.42, blue: 0.38)
+    /// Accent-wash fill for note nodes.
+    static let noteFill = PopiStyle.accentWash
+    /// Paper fill for meeting nodes.
+    static let meetingFill = PopiStyle.surface
+    /// Indigo accent icon for note nodes.
+    static let noteIcon = PopiStyle.jade
+    /// Ink icon for meeting nodes.
+    static let meetingIcon = PopiStyle.ink
+    /// Quiet stroke that defines paper circles on the page.
+    static let nodeStroke = PopiStyle.rule
     /// Quiet stroke for ordinary edges.
-    static let edge = Color.gray
+    static let edge = PopiStyle.secondaryInk
     /// Tinted stroke for edges touching the focus node.
-    static let rootEdge = Color(red: 0.02, green: 0.42, blue: 0.37)
+    static let rootEdge = PopiStyle.jade
     /// Focus-node emphasis ring.
-    static let rootRing = Color(red: 0.02, green: 0.42, blue: 0.37)
+    static let rootRing = PopiStyle.jade
 }
 
 // MARK: - Self-checks

@@ -11,8 +11,9 @@ import Foundation
 // owner/deadline grounding, default-title detection, failure
 // classification, unambiguous citation repair, case/punctuation-tolerant quote
 // resolution (evidence is still the exact source span), the deterministic line
-// fallback, and M3 action-item triage (Mine/Others/Needs review, changed
-// deadline, cancellation, carry-over identity).
+// fallback, M3 action-item triage (Mine/Others/Needs review, changed deadline,
+// cancellation, carry-over identity), and unified chunking with scripted
+// model replies.
 //
 // Compile on a Mac with Xcode 27 (MeetingMemories.swift provides the memory
 // fact types MeetingSummary.swift now references):
@@ -1160,9 +1161,10 @@ struct CheckSummary {
         // Build 40: the unified chunk parser is tolerant and never exact-quote-checks.
         let unifiedSegments = englishMeeting.segments
         let unifiedReply = """
-        SUMMARY: The team kept the API and moved the launch.
+        **SUMMARY:**
+        The team kept the API and moved the launch.
 
-        A|1|send the deck|Alex||Friday
+        - A|1|send the deck|Alex||Friday
         P|2|Sam|self
         E|1|launch|next Tuesday|
         M|3|interesting|Prefers async standups.
@@ -1188,6 +1190,57 @@ struct CheckSummary {
                "unified parser reads a durable fact")
         expect(unified.rejectedLineCount == 1,
                "an out-of-range source number is dropped and counted, never fatal")
+
+        #if canImport(FoundationModels)
+        let taskLine = segment("Maya will send the deck by Friday.", line: 101)
+        let eventLine = segment("The launch is next Tuesday.", line: 102)
+        let memoryLine = segment("I prefer async standups.", line: 103)
+        let repeatedEvent = segment("The launch is next Tuesday.", line: 104)
+        let analysisChunks = [[taskLine], [eventLine, memoryLine], [repeatedEvent]]
+        let chunkResponder: @Sendable (String, Int) async throws -> String = { prompt, _ in
+            if prompt.contains("Transcript:") {
+                if prompt.contains("Maya will") {
+                    return "SUMMARY: Maya agreed to send the deck.\nA|1|send the deck|Maya||Friday\nA|1|buy the team dinner|Maya||Friday"
+                }
+                if prompt.contains("I prefer") {
+                    return "SUMMARY: The launch was scheduled.\nE|1|launch|next Tuesday|\nM|2|interesting|I prefer async standups"
+                }
+                return "SUMMARY: The launch date was repeated.\nE|1|launch|next Tuesday|"
+            }
+            return "Maya will send the deck, and the launch is scheduled for next Tuesday."
+        }
+        let bundled = await MeetingSummaryEngine.summarizeUnifiedChunks(
+            meeting: englishMeeting, chunks: analysisChunks, language: .english,
+            backend: .qwen3, progress: .init(), respond: chunkResponder
+        )
+        expect(bundled.summary?.contains("and the launch") == true && bundled.coverage.isComplete,
+               "the same chunk run stitches its prose into one complete summary")
+        expect(bundled.items.map(\.sourceID) == [taskLine.id] && bundled.items.first?.due == "Friday"
+            && bundled.events.map(\.sourceID) == [eventLine.id]
+            && bundled.facts.map(\.source.segmentID) == [memoryLine.id],
+               "structured outputs retain source anchors, deduplicate events and drop ungrounded task wording")
+        let failedMerge = await MeetingSummaryEngine.summarizeUnifiedChunks(
+            meeting: englishMeeting, chunks: analysisChunks, language: .english,
+            backend: .appleIntelligence, progress: .init()
+        ) { prompt, maxTokens in
+            guard prompt.contains("Transcript:") else { throw MeetingInferenceIssue.emptyReply }
+            return try await chunkResponder(prompt, maxTokens)
+        }
+        expect(failedMerge.summary == nil && failedMerge.issue == .emptyReply
+            && failedMerge.items.count == 1 && failedMerge.events.count == 1 && failedMerge.facts.count == 1,
+               "a failed prose stitch does not discard successful task, event, or memory extraction")
+        let longAnalysis = await MeetingSummaryEngine.summarizeUnifiedChunks(
+            meeting: englishMeeting,
+            chunks: (1...12).map { [segment("A useful transcript part.", line: $0)] },
+            language: .english, backend: .appleIntelligence, progress: .init()
+        ) { prompt, _ in
+            if prompt.contains("Transcript:") { return "SUMMARY: Discussed a useful topic." }
+            guard !prompt.contains("Part 6:") else { throw MeetingInferenceIssue.contextWindow }
+            return "Combined note."
+        }
+        expect(longAnalysis.summary == "Combined note." && longAnalysis.producedChunkCount == 12,
+               "long meetings reduce sequential batches instead of exceeding a single reducer prompt")
+        #endif
 
         // MARK: Typed evidence map-reduce (Build 35)
 

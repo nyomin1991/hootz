@@ -3,11 +3,16 @@ import UIKit
 
 // Build 19 meeting reader: a meeting is a document, not a dashboard.
 //
-// One stable order for every route: header and its in-meeting search bar,
-// opening passage (Summary or a verbatim Transcript excerpt), People, Actions,
-// then the supplementary sections (Linked notes, Recording history), and the
-// Transcript at the very bottom. The Sections menu jumps within the one
-// scroll. A citation — from Search, Daily Recap, an action, a person, or the
+// Hootz 2.0 presents that document as an indigo field notebook: an editorial
+// header (kicker, serif title, date, real metadata, and quick Summary /
+// Transcript jumps), the two reading modes in priority order — the Summary
+// card, then the extracted Tasks, Events, and Memories — and the ruled
+// Transcript page, so readers can move from takeaways and follow-ups to
+// evidence in one motion, with the supplementary sections last. One stable
+// order for every route: header and its in-meeting search bar, Summary,
+// Tasks, Events, Memories, Transcript, People, Linked notes, Recording
+// history. The Sections menu jumps within the one
+// scroll. A citation — from Search, Daily Recap, a task, a person, or the
 // direct `focusSegmentID` route — scrolls to the exact segment and leaves the
 // persimmon margin mark on that line for VoiceOver and for the eye, without
 // rearranging the document. Search never calls a model: it matches stored
@@ -18,6 +23,18 @@ import UIKit
 // speaker naming / "This is me" / reset, action-item confirm/dismiss, person
 // suggestions, rename, export, delete, and linked-note creation all still go
 // through the same SpeechProbe API and the same stable segment IDs.
+//
+// Hootz 2.0 is presentation-only: state flags, citation ids, controller
+// calls, and the manual-summarize paths are untouched; the surface is
+// restyled with the shared notebook tokens (`PopiStyle.surface`,
+// `accentWash`, `success`, `warning`, `onAccent`, and the `.hootzPanel()`
+// card treatment). The standalone Key-points section, its automatic refresh,
+// and the extractive Transcript-excerpt fallback are gone from this screen —
+// the summarizer owns generating the summary plus tasks, events, and
+// memories for both backends, and without a generated summary the page says
+// so honestly and points to the transcript. Stored key-point data, the
+// model's legacy read paths, and every explicit rescan/review control are
+// kept: nothing is deleted here, and no generation runs on open/reopen.
 //
 // Build 37 wires the manual summarize action for durable phone debugging:
 // while the run is active it shows the worker's real chunk counts (X of Y),
@@ -46,7 +63,8 @@ struct BetaMeetingView: View {
     @State private var confirmDelete = false
     @State private var errorMessage: String?
     // The model never runs on navigation, only on the explicit action below
-    // or after a transcript commit; until then the excerpt fallback shows.
+    // or after a transcript commit; until then the Summary section shows an
+    // honest empty state pointing to the transcript.
     @State private var summarizing = false
     @State private var summaryNotice: String?
     // Build 37: the manual summarize run's live worker report (stage message
@@ -95,7 +113,7 @@ struct BetaMeetingView: View {
     @State private var lookupCache = MeetingReadLookupCache()
 
     /// DEBUG-only profiling hook: `--hootz-profile-skip-meeting-analysis`
-    /// skips the automatic key-point and event `.task` refreshes so a profile
+    /// skips the automatic event-suggestion `.task` refresh so a profile
     /// measures the meeting reader itself. Manual rescans still run.
     private static let runsAutomaticMeetingAnalysis: Bool = {
         #if DEBUG
@@ -110,11 +128,14 @@ struct BetaMeetingView: View {
     /// Dynamic Type keeps scaling it.
     @ScaledMetric(relativeTo: .caption2) private var transcriptStampInset: CGFloat = 52
 
+    /// Editorial-header symbol tile; scales with body text like every other
+    /// glyph on the page.
+    @ScaledMetric(relativeTo: .body) private var headerSymbolSize: CGFloat = 34
+
     /// Anchors for the Sections menu. Each is attached to a section header.
     private enum Anchor: String {
         case search = "meeting.section.search"
         case passage = "meeting.section.passage"
-        case keyPoints = "meeting.section.keypoints"
         case transcript = "meeting.section.transcript"
         case actions = "meeting.section.actions"
         case events = "meeting.section.events"
@@ -131,44 +152,46 @@ struct BetaMeetingView: View {
             ScrollViewReader { scroll in
                 List {
                     documentHeader(for: meeting, scroll: scroll)
-                    passageSection(for: meeting, scroll: scroll)
-                    keyPointsSection(for: meeting, scroll: scroll)
-                    actionItemsSection(for: meeting, lookup: lookup, scroll: scroll)
                     meetingSearchSection(for: meeting, lookup: lookup, scroll: scroll)
-                    peopleSection(for: meeting, lookup: lookup, scroll: scroll)
+                    passageSection(for: meeting, scroll: scroll)
+                    // The extracted sections sit directly below Summary and
+                    // above the Transcript, so the document reads as one
+                    // coherent page: takeaways, follow-ups, then evidence.
+                    actionItemsSection(for: meeting, lookup: lookup, scroll: scroll)
                     eventsSection(for: meeting, lookup: lookup, scroll: scroll)
                     memoriesSection(for: meeting, lookup: lookup)
+                    if !meeting.passes.isEmpty {
+                        transcriptSection(for: meeting, lookup: lookup)
+                    }
+                    peopleSection(for: meeting, lookup: lookup, scroll: scroll)
                     linkedNotesSection(for: meeting)
                     if let events = meeting.captureGaps, !events.isEmpty {
                         captureHistory(events)
-                    }
-                    if !meeting.passes.isEmpty {
-                        transcriptSection(for: meeting, lookup: lookup)
                     }
                 }
                 .listStyle(.plain)
                 .listSectionSpacing(16)
                 .scrollContentBackground(.hidden)
                 .background(PopiStyle.canvas)
-                // Build 25: key points are extractive, so they can be computed
-                // on open. `refreshKeyPoints` is idempotent — it writes only
-                // when the stored bullets differ from the computed result — so
-                // this never churns the library, and a correction that changed
-                // a cited line is healed on the next open instead of leaving a
-                // stale quote behind. The multilingual MiniLM embedder is used
-                // when it is already downloaded; otherwise the deterministic
-                // lexical embedder ranks the same candidates (and nothing is
-                // downloaded from here).
-                .task(id: evidence) {
-                    guard Self.runsAutomaticMeetingAnalysis else { return }
-                    _ = await probe.refreshKeyPoints(for: meetingID)
-                }
-                // M7: deterministic event suggestions are cheap and pure, so
-                // they are re-scanned when the meeting opens or its transcript
-                // revision changes. Idempotent — an unchanged scan writes
-                // nothing, and a founder's confirmation/dismissal survives.
+                // M7: deterministic event suggestions are cheap and pure, so a
+                // meeting with no stored suggestions, no current summary, and
+                // no running analysis is scanned when it opens or its
+                // transcript revision changes. Idempotent — an unchanged scan
+                // writes nothing, and a founder's confirmation/dismissal
+                // survives. The unified summarizer writes events for both
+                // backends, so the automatic legacy spotter is skipped while
+                // any stored suggestions exist, a generated summary exists, or
+                // an analysis is in flight: re-running it over unconfirmed
+                // unified results could overwrite them. Explicit "Scan again
+                // for events" remains the on-demand path. (The former
+                // automatic key-point refresh is gone with the standalone
+                // surface: generation is owned by the summarizer, never by
+                // opening this screen.)
                 .task(id: meeting.transcriptRevision ?? 0) {
                     guard Self.runsAutomaticMeetingAnalysis else { return }
+                    guard !summarizing, !ManualSummaryRunGate.isRunning else { return }
+                    guard meeting.displaySummary == nil else { return }
+                    guard (meeting.calendarEventSuggestions ?? []).isEmpty else { return }
                     _ = await probe.refreshCalendarEventSuggestions(for: meetingID)
                 }
                 // Build 37: load the durable last-run summarize diagnostic.
@@ -271,24 +294,61 @@ struct BetaMeetingView: View {
 
     // MARK: - Header
 
+    /// The document's editorial header: a type kicker, the meeting's own
+    /// title in the editorial serif, the captured date, and the real
+    /// metadata stored with the record (recorded duration, recognition
+    /// languages, stored speaker count). Nothing here is derived beyond
+    /// what the record already carries; absent facts are omitted rather
+    /// than guessed. The title is rendered verbatim (`Text(String)`), so a
+    /// user-authored name is never run through the string catalog.
     private func documentHeader(for meeting: MeetingRecord, scroll: ScrollViewProxy) -> some View {
         Section {
-            VStack(alignment: .leading, spacing: 8) {
-                Text(meeting.title)
-                    .font(.title2.weight(.semibold))
-                    .foregroundStyle(PopiStyle.ink)
-                    .textSelection(.enabled)
-                Text(Self.documentDate(meeting.createdAt))
-                    .font(.footnote.monospacedDigit())
-                    .foregroundStyle(PopiStyle.secondaryInk)
+            VStack(alignment: .leading, spacing: 12) {
+                HStack(alignment: .top, spacing: 12) {
+                    Image(systemName: "waveform")
+                        .font(.body.weight(.semibold))
+                        .foregroundStyle(PopiStyle.jade)
+                        .frame(width: headerSymbolSize, height: headerSymbolSize)
+                        .background(
+                            PopiStyle.accentWash,
+                            in: RoundedRectangle(cornerRadius: 9, style: .continuous)
+                        )
+                        .accessibilityHidden(true)
+
+                    VStack(alignment: .leading, spacing: 5) {
+                        Text("Conversation")
+                            .font(.footnote.weight(.semibold))
+                            .textCase(.uppercase)
+                            .foregroundStyle(PopiStyle.jade)
+                        Text(meeting.title)
+                            .font(.system(.title2, design: .serif).weight(.semibold))
+                            .foregroundStyle(PopiStyle.ink)
+                            .textSelection(.enabled)
+                            .fixedSize(horizontal: false, vertical: true)
+                        Text(Self.documentDate(meeting.createdAt))
+                            .font(.footnote.monospacedDigit())
+                            .foregroundStyle(PopiStyle.secondaryInk)
+                        if let facts = Self.documentFactsText(for: meeting) {
+                            facts
+                                .font(.footnote.monospacedDigit())
+                                .foregroundStyle(PopiStyle.secondaryInk)
+                        }
+                    }
+                }
+                .accessibilityElement(children: .combine)
+
+                quickJumps(for: meeting, scroll: scroll)
+
                 if let events = meeting.captureGaps, !events.isEmpty {
                     Button {
                         jump(to: .history, with: scroll)
                     } label: {
                         Label("Recording has gaps · View history", systemImage: "exclamationmark.triangle")
                             .font(.footnote)
+                            .frame(minHeight: 44, alignment: .leading)
+                            .contentShape(Rectangle())
                     }
-                    .foregroundStyle(PopiStyle.jade)
+                    .foregroundStyle(PopiStyle.warning)
                     .buttonStyle(.borderless)
                 }
                 if let retranscribeNotice {
@@ -299,14 +359,12 @@ struct BetaMeetingView: View {
                             : "checkmark.circle"
                     )
                     .font(.footnote)
-                    .foregroundStyle(retranscribeFailed ? Color.red : PopiStyle.secondaryInk)
+                    .foregroundStyle(retranscribeFailed ? PopiStyle.warning : PopiStyle.success)
                     .fixedSize(horizontal: false, vertical: true)
                 }
             }
-            .padding(.top, 8)
-            .padding(.bottom, 4)
-            .listRowSeparator(.hidden)
-            .listRowBackground(PopiStyle.canvas)
+            .padding(.top, 4)
+            .meetingRow()
         }
     }
 
@@ -316,31 +374,112 @@ struct BetaMeetingView: View {
         return "\(day) · \(time)"
     }
 
+    /// Clear quick jumps near the title. Both scroll to existing section
+    /// anchors in the one List, so neither hides nor recreates content and
+    /// ScrollViewReader's citation/segment anchors stay stable.
+    private func quickJumps(for meeting: MeetingRecord, scroll: ScrollViewProxy) -> some View {
+        HStack(spacing: 8) {
+            Button {
+                jump(to: .passage, with: scroll)
+            } label: {
+                Label("Summary", systemImage: "text.quote")
+                    .font(.footnote.weight(.semibold))
+                    .foregroundStyle(PopiStyle.jade)
+                    .padding(.horizontal, 12)
+                    .frame(minHeight: 44)
+                    .background(PopiStyle.accentWash, in: Capsule())
+                    .contentShape(Capsule())
+            }
+            .buttonStyle(.borderless)
+            .accessibilityLabel("Jump to Summary")
+            .accessibilityHint("Scrolls to the summary")
+            if !meeting.passes.isEmpty {
+                Button {
+                    jump(to: .transcript, with: scroll)
+                } label: {
+                    Label("Transcript", systemImage: "text.alignleft")
+                        .font(.footnote.weight(.semibold))
+                        .foregroundStyle(PopiStyle.jade)
+                        .padding(.horizontal, 12)
+                        .frame(minHeight: 44)
+                        .background(PopiStyle.accentWash, in: Capsule())
+                        .contentShape(Capsule())
+                }
+                .buttonStyle(.borderless)
+                .accessibilityLabel("Jump to Transcript")
+                .accessibilityHint("Scrolls to the transcript")
+            }
+        }
+    }
+
+    /// The document's real metadata as one wrapping line. Each part comes
+    /// from the stored record: the longest recorded pass duration (parallel
+    /// passes share one capture), the distinct recognition languages, and
+    /// the stored anonymous speaker count. Concatenated `Text` runs keep
+    /// every fact wrappable under Dynamic Type.
+    private static func documentFactsText(for meeting: MeetingRecord) -> Text? {
+        var parts: [Text] = []
+        if let duration = meeting.passes.map(\.seconds).max(),
+           duration > 0,
+           let clock = TranscriptTiming.clockString(duration) {
+            parts.append(Text("Recorded \(clock)"))
+        }
+        let languages = documentLanguages(for: meeting)
+        if !languages.isEmpty {
+            parts.append(Text(languages))
+        }
+        let speakers = Set((meeting.speakerTurns ?? []).map(\.ordinal)).count
+        if speakers > 0 {
+            if speakers == 1 {
+                parts.append(Text("1 speaker"))
+            } else {
+                parts.append(Text("\(speakers) speakers"))
+            }
+        }
+        guard let first = parts.first else { return nil }
+        return parts.dropFirst().reduce(first) { $0 + Text(verbatim: " · ") + $1 }
+    }
+
+    /// Distinct recognition languages in pass order, e.g. "EN + 中文".
+    private static func documentLanguages(for meeting: MeetingRecord) -> String {
+        var seen = Set<String>()
+        let names = meeting.passes.compactMap { pass -> String? in
+            let code = pass.locale
+                .split(separator: "-", maxSplits: 1)
+                .first
+                .map(String.init)
+                ?? pass.locale
+            let name: String
+            switch code.lowercased() {
+            case "en": name = "EN"
+            case "zh", "cmn", "yue": name = "中文"
+            default: name = code.uppercased()
+            }
+            return seen.insert(name).inserted ? name : nil
+        }
+        return names.joined(separator: " + ")
+    }
+
     // MARK: - Sections menu
 
     private func sectionsMenu(for meeting: MeetingRecord, scroll: ScrollViewProxy) -> some View {
         Menu {
             Button("Search", systemImage: "magnifyingglass") { jump(to: .search, with: scroll) }
-            Button(
-                meeting.displaySummary == nil ? "Transcript excerpt" : "Summary",
-                systemImage: "text.quote"
-            ) {
+            Button("Summary", systemImage: "text.quote") {
                 jump(to: .passage, with: scroll)
             }
-            Button("Key points", systemImage: "list.bullet.rectangle") {
-                jump(to: .keyPoints, with: scroll)
+            if !meeting.passes.isEmpty {
+                Button("Transcript", systemImage: "text.alignleft") { jump(to: .transcript, with: scroll) }
             }
-            Button("People", systemImage: "person.2") { jump(to: .people, with: scroll) }
-            Button("Actions", systemImage: "checklist") { jump(to: .actions, with: scroll) }
+            Button("Tasks", systemImage: "checklist") { jump(to: .actions, with: scroll) }
             Button("Events", systemImage: "calendar.badge.plus") { jump(to: .events, with: scroll) }
+            Button("Memories", systemImage: "sparkles") { jump(to: .memories, with: scroll) }
+            Button("People", systemImage: "person.2") { jump(to: .people, with: scroll) }
             Button("Linked notes", systemImage: "link") { jump(to: .notes, with: scroll) }
             if let events = meeting.captureGaps, !events.isEmpty {
                 Button("Recording history", systemImage: "clock.arrow.circlepath") {
                     jump(to: .history, with: scroll)
                 }
-            }
-            if !meeting.passes.isEmpty {
-                Button("Transcript", systemImage: "text.alignleft") { jump(to: .transcript, with: scroll) }
             }
         } label: {
             HStack(spacing: 3) {
@@ -467,6 +606,34 @@ struct BetaMeetingView: View {
         }
     }
 
+    /// The source anchor shared by the extracted sections: a small indigo
+    /// pill that jumps to the exact cited transcript line and carries its
+    /// own visual hierarchy, so evidence links read as links. The 44-point
+    /// target extends beyond the visible capsule.
+    private func citedLineAnchor(
+        for segment: TranscriptSegment,
+        id: String,
+        scroll: ScrollViewProxy
+    ) -> some View {
+        Button {
+            reveal(id, with: scroll)
+        } label: {
+            Label(
+                segment.displayStamp.map { "Cited line \($0)" } ?? "Cited line",
+                systemImage: "arrow.down.circle"
+            )
+            .font(.caption.weight(.semibold).monospacedDigit())
+            .foregroundStyle(PopiStyle.jade)
+            .padding(.horizontal, 10)
+            .padding(.vertical, 2)
+            .background(PopiStyle.accentWash, in: Capsule())
+            .frame(minHeight: 44, alignment: .leading)
+            .contentShape(Rectangle())
+        }
+        .buttonStyle(.borderless)
+        .accessibilityHint("Scrolls to this line in the transcript")
+    }
+
     // MARK: - In-meeting search
 
     /// Literal, case-insensitive search over stored transcript text only. It
@@ -530,7 +697,7 @@ struct BetaMeetingView: View {
                 .padding(.leading, 12)
                 .padding(.trailing, queryIsEmpty ? 12 : 0)
                 .frame(minHeight: 44)
-                .background(PopiStyle.canvas, in: RoundedRectangle(cornerRadius: 10, style: .continuous))
+                .background(PopiStyle.surface, in: RoundedRectangle(cornerRadius: 10, style: .continuous))
                 .overlay(
                     RoundedRectangle(cornerRadius: 10, style: .continuous)
                         .strokeBorder(PopiStyle.rule, lineWidth: 1)
@@ -568,7 +735,7 @@ struct BetaMeetingView: View {
                     .accessibilityLabel("Next transcript match")
                 }
             }
-            .listRowBackground(PopiStyle.canvas)
+            .meetingRow()
             .onChange(of: searchQuery) { _, _ in
                 // A new query starts a new result set; the highlight is cleared
                 // without touching the citation mark the route arrived with.
@@ -644,10 +811,10 @@ struct BetaMeetingView: View {
                 .foregroundStyle(PopiStyle.secondaryInk)
                 .accessibilityLabel("Clear transcript search")
             }
-            .padding(.leading, 16)
+            .padding(.leading, 20)
             .padding(.trailing, 8)
             .frame(maxWidth: .infinity, minHeight: 44, alignment: .leading)
-            .background(PopiStyle.canvas)
+            .background(PopiStyle.surface)
             .overlay(alignment: .bottom) {
                 Rectangle()
                     .fill(PopiStyle.rule)
@@ -704,69 +871,112 @@ struct BetaMeetingView: View {
 
     // MARK: - Opening passage
 
-    /// A stored summary is labeled Summary; the fallback is the verbatim
-    /// Transcript excerpt built from the existing lines. The generate action
-    /// and its per-call notice are unchanged, and opening the document never
-    /// runs the model. Build 37: while the generate action runs, its live
-    /// chunk status sits directly beneath it, and the durable summarize
-    /// diagnostic card stays beneath that (easy to find, never moved).
+    /// A generated summary is labeled Summary. Without one there is no
+    /// extractive excerpt fallback: the section says so honestly and offers a
+    /// jump to the transcript instead. The generate action and its per-call
+    /// notice are unchanged, and opening the document never runs the model.
+    /// Build 37: while the generate action runs, its live chunk status sits
+    /// directly beneath it, and the durable summarize diagnostic card stays
+    /// beneath that (easy to find, never moved).
+    ///
+    /// Hootz 2.0 gives the takeaways their own document mode: a generated
+    /// summary sits on a paper panel with a leading accent rule, and the
+    /// generate action is the page's one prominent indigo button. The copy
+    /// makes clear that Summarize also finds tasks, events, and memories. A
+    /// failed run leaves the honest empty panel exactly where it was.
     private func passageSection(for meeting: MeetingRecord, scroll: ScrollViewProxy) -> some View {
         Section {
-            Group {
-                if let summary = meeting.displaySummary {
-                    summaryParagraph(for: meeting, summary: summary, scroll: scroll)
-                    Text("Verify against the transcript.")
+            if let summary = meeting.displaySummary {
+                summaryParagraph(for: meeting, summary: summary, scroll: scroll)
+                    .hootzPanel()
+                    .overlay(alignment: .leading) {
+                        // The takeaways mode carries an accent rule in the
+                        // margin; the evidence mode below is the ruled page.
+                        Capsule()
+                            .fill(PopiStyle.jade)
+                            .frame(width: 4)
+                            .padding(.vertical, 10)
+                            .accessibilityHidden(true)
+                    }
+                    .meetingRow()
+                Text("Verify against the transcript.")
+                    .font(.footnote)
+                    .foregroundStyle(PopiStyle.secondaryInk)
+                    .meetingRow(top: 6, bottom: 0)
+            } else if meeting.hasTranscriptText {
+                VStack(alignment: .leading, spacing: 8) {
+                    Text("No summary yet.")
+                        .font(.body.weight(.semibold))
+                        .foregroundStyle(PopiStyle.ink)
+                    Text("Summarize this meeting to generate a summary and find tasks, events, and memories. The transcript is below.")
                         .font(.footnote)
                         .foregroundStyle(PopiStyle.secondaryInk)
-                } else if meeting.excerptLines.isEmpty {
-                    Text("No transcript text was saved, so there is nothing to summarize.")
-                        .font(.body)
-                        .foregroundStyle(PopiStyle.secondaryInk)
-                } else {
-                    VStack(alignment: .leading, spacing: 8) {
-                        ForEach(Array(meeting.excerptLines.enumerated()), id: \.offset) { _, line in
-                            Text("“\(line)”")
-                                .font(.body)
-                                .foregroundStyle(PopiStyle.ink)
-                                .lineLimit(3)
-                        }
-                    }
-                    .textSelection(.enabled)
+                        .fixedSize(horizontal: false, vertical: true)
                 }
-                if meeting.hasTranscriptText {
+                .frame(maxWidth: .infinity, alignment: .leading)
+                .hootzPanel()
+                .meetingRow()
+                if !meeting.passes.isEmpty {
                     Button {
-                        generateSummary()
+                        jump(to: .transcript, with: scroll)
                     } label: {
-                        Label(
-                            summarizing
-                                ? "Summarizing…"
-                                : (meeting.displaySummary == nil ? "Summarize meeting" : "Regenerate summary"),
-                            systemImage: "sparkles"
-                        )
-                        .font(.subheadline)
+                        Label("Jump to transcript", systemImage: "text.alignleft")
+                            .font(.subheadline.weight(.semibold))
+                            .frame(minHeight: 44, alignment: .leading)
+                            .contentShape(Rectangle())
                     }
                     .foregroundStyle(PopiStyle.jade)
                     .buttonStyle(.borderless)
-                    .disabled(summarizing || probe.recording)
+                    .meetingRow(top: 2, bottom: 2)
                 }
-                if summarizing {
-                    summaryRunActiveStatus
-                }
-                if let summaryNotice {
-                    Text(summaryNotice)
-                        .font(.footnote)
-                        .foregroundStyle(PopiStyle.secondaryInk)
-                }
-                if let summaryTrace {
-                    summaryDiagnosticCard(summaryTrace)
-                }
+            } else {
+                Text("No transcript text was saved, so there is nothing to summarize.")
+                    .font(.body)
+                    .foregroundStyle(PopiStyle.secondaryInk)
+                    .meetingRow()
             }
-            .listRowBackground(PopiStyle.canvas)
+            if meeting.hasTranscriptText {
+                Button {
+                    generateSummary()
+                } label: {
+                    Label(
+                        summarizing
+                            ? "Summarizing…"
+                            : (meeting.displaySummary == nil ? "Summarize meeting" : "Regenerate summary"),
+                        systemImage: "sparkles"
+                    )
+                    .font(.subheadline.weight(.semibold))
+                    .foregroundStyle(PopiStyle.onAccent)
+                }
+                .buttonStyle(.borderedProminent)
+                .tint(PopiStyle.jade)
+                .disabled(summarizing || probe.recording)
+                .meetingRow(top: 8, bottom: 2)
+                Text("Summarize also finds tasks, events, and memories from the transcript.")
+                    .font(.footnote)
+                    .foregroundStyle(PopiStyle.secondaryInk)
+                    .fixedSize(horizontal: false, vertical: true)
+                    .meetingRow(top: 0, bottom: 4)
+            }
+            if summarizing {
+                summaryRunActiveStatus
+                    .hootzPanel()
+                    .meetingRow(top: 2, bottom: 2)
+            }
+            if let summaryNotice {
+                Text(summaryNotice)
+                    .font(.footnote)
+                    .foregroundStyle(PopiStyle.secondaryInk)
+                    .fixedSize(horizontal: false, vertical: true)
+                    .meetingRow(top: 2, bottom: 2)
+            }
+            if let summaryTrace {
+                summaryDiagnosticCard(summaryTrace)
+                    .hootzPanel()
+                    .meetingRow(top: 2, bottom: 2)
+            }
         } header: {
-            sectionHeader(
-                meeting.displaySummary == nil ? "Transcript excerpt" : "Summary",
-                anchor: .passage
-            )
+            sectionHeader("Summary", anchor: .passage)
         }
     }
 
@@ -1083,7 +1293,7 @@ struct BetaMeetingView: View {
     /// live while a run is going and — through the local checkpoint —
     /// still present after a crash or relaunch, showing the last run's
     /// stage, timestamps, and sanitized terminal status, which distinguishes
-    /// a saved run from a fallback that left the excerpt in place. The copy
+    /// a saved run from a run that saved nothing. The copy
     /// control exports exactly what is shown; the trace itself is also
     /// long-press-selectable.
     private func summaryDiagnosticCard(_ trace: SummaryRunTrace) -> some View {
@@ -1120,7 +1330,7 @@ struct BetaMeetingView: View {
                 if trace.status == .interrupted {
                     Text("This run recorded no outcome — the app quit or crashed while it was running.")
                         .font(.caption2)
-                        .foregroundStyle(Color.red)
+                        .foregroundStyle(PopiStyle.warning)
                         .fixedSize(horizontal: false, vertical: true)
                 }
                 DisclosureGroup("Checkpoint details") {
@@ -1184,11 +1394,15 @@ struct BetaMeetingView: View {
     }
 
     private static func diagnosticStatusColor(_ status: SummaryRunTrace.Status) -> Color {
+        // Saved terminals use the success tone; unfinished or attention
+        // states use the warning tone. Red stays reserved for destructive
+        // actions and live capture.
         switch status {
-        case .running, .saved, .savedWithNotice: PopiStyle.jade
-        case .fallback: .orange
+        case .running: PopiStyle.jade
+        case .saved, .savedWithNotice: PopiStyle.success
+        case .fallback: PopiStyle.warning
         case .cancelled: PopiStyle.secondaryInk
-        case .interrupted: .red
+        case .interrupted: PopiStyle.warning
         case .ended: PopiStyle.secondaryInk
         }
     }
@@ -1283,81 +1497,14 @@ struct BetaMeetingView: View {
         }
     }
 
-    // MARK: - Key points
-
-    /// The extractive summary, rendered as the verbatim lines it is made of.
-    ///
-    /// It is deliberately a different section from Summary: a generated
-    /// summary is prose that must be verified against the transcript, while a
-    /// key point *is* a transcript line, so there is nothing to verify. Each row
-    /// carries its clock stamp and speaker (when stored) and taps through to
-    /// that exact line. `meeting.keyPoints == nil` means the pass never ran;
-    /// an empty array means it ran and no line qualified — two different facts,
-    /// and the copy says which one it is.
-    private func keyPointsSection(for meeting: MeetingRecord, scroll: ScrollViewProxy) -> some View {
-        let points = meeting.keyPoints ?? []
-        return Section {
-            if points.isEmpty {
-                Text(keyPointsEmptyMessage(for: meeting))
-                    .font(.subheadline)
-                    .foregroundStyle(PopiStyle.secondaryInk)
-                    .fixedSize(horizontal: false, vertical: true)
-            }
-            ForEach(points) { bullet in
-                keyPointRow(bullet, scroll: scroll)
-            }
-        } header: {
-            sectionHeader("Key points", anchor: .keyPoints)
-        }
-    }
-
-    private func keyPointsEmptyMessage(for meeting: MeetingRecord) -> String {
-        guard meeting.hasTranscriptText else {
-            return "No transcript text was saved, so there are no key points."
-        }
-        if meeting.keyPoints == nil {
-            return "Key points are read from the transcript when this meeting opens."
-        }
-        return "No line in this transcript was long enough to be a key point."
-    }
-
-    private func keyPointRow(_ bullet: ExtractiveBullet, scroll: ScrollViewProxy) -> some View {
-        Button {
-            // The bullet's id is the first contributing segment's stable id,
-            // which is also the transcript row's anchor; a merged bullet opens
-            // at the first line it folded in.
-            reveal(bullet.id, with: scroll)
-        } label: {
-            VStack(alignment: .leading, spacing: 6) {
-                HStack(spacing: 8) {
-                    Text(bullet.clockStamp ?? "—")
-                        .font(.caption.monospacedDigit())
-                        .foregroundStyle(PopiStyle.secondaryInk)
-                    if let speaker = bullet.speakerLabel {
-                        Text(speaker)
-                            .font(.caption.weight(.semibold))
-                            .foregroundStyle(PopiStyle.secondaryInk)
-                    }
-                    Spacer(minLength: 0)
-                }
-                Text(bullet.text)
-                    .font(.subheadline)
-                    .foregroundStyle(PopiStyle.ink)
-                    .multilineTextAlignment(.leading)
-                    .fixedSize(horizontal: false, vertical: true)
-            }
-            .frame(maxWidth: .infinity, alignment: .leading)
-            .contentShape(Rectangle())
-        }
-        .buttonStyle(.plain)
-        .accessibilityHint("Shows this line in the transcript")
-    }
-
     // MARK: - Section headers
 
+    /// A quiet section label. The two document modes (Summary, Transcript)
+    /// and the extracted sections (Tasks, Events, Memories) all use the
+    /// same one so the page keeps a single rhythm.
     private func sectionHeader(_ title: String) -> some View {
         Text(title)
-            .font(.subheadline.weight(.semibold))
+            .font(.footnote.weight(.semibold))
             .foregroundStyle(PopiStyle.secondaryInk)
             .textCase(nil)
     }
@@ -1369,17 +1516,21 @@ struct BetaMeetingView: View {
 
     // MARK: - Recording history
 
+    /// Supplementary ruled rows: the capture events this recording actually
+    /// observed, with wall-clock stamps in monospaced digits.
     private func captureHistory(_ events: [CaptureGapEvent]) -> some View {
         Section {
             ForEach(events.indices, id: \.self) { index in
                 let event = events[index]
                 VStack(alignment: .leading, spacing: 4) {
                     Text(captureEventTitle(event.kind))
+                        .font(.subheadline)
                         .foregroundStyle(PopiStyle.ink)
                     Text(event.at.formatted(date: .abbreviated, time: .shortened))
                         .font(.footnote.monospacedDigit())
                         .foregroundStyle(PopiStyle.secondaryInk)
                 }
+                .ruledMeetingRow()
             }
         } header: {
             sectionHeader("Recording history", anchor: .history)
@@ -1401,7 +1552,7 @@ struct BetaMeetingView: View {
         }
     }
 
-    // MARK: - Action items
+    // MARK: - Tasks
 
     /// Cited, local action-item suggestions. Unconfirmed proposals whose
     /// cited line was corrected are already invalidated in storage; this
@@ -1428,30 +1579,46 @@ struct BetaMeetingView: View {
                     Label(
                         proposingItems
                             ? "Suggesting…"
-                            : (items.isEmpty ? "Suggest action items" : "Regenerate suggestions"),
+                            : (items.isEmpty ? "Suggest tasks" : "Regenerate task suggestions"),
                         systemImage: "checklist"
                     )
-                    .font(.subheadline)
+                    .font(.subheadline.weight(.semibold))
+                    .frame(minHeight: 44, alignment: .leading)
+                    .contentShape(Rectangle())
                 }
                 .foregroundStyle(PopiStyle.jade)
                 .buttonStyle(.borderless)
                 .disabled(proposingItems || probe.recording)
+                .meetingRow()
             }
             if let itemNotice {
                 Text(itemNotice)
                     .font(.footnote)
                     .foregroundStyle(PopiStyle.secondaryInk)
+                    .fixedSize(horizontal: false, vertical: true)
+                    .meetingRow()
+            }
+            if items.isEmpty {
+                Text("No tasks found yet.")
+                    .font(.footnote)
+                    .foregroundStyle(PopiStyle.secondaryInk)
+                    .fixedSize(horizontal: false, vertical: true)
+                    .meetingRow()
             }
             ForEach(items) { item in
                 actionItemRow(item, in: meeting, lookup: lookup, scroll: scroll)
             }
         } header: {
-            sectionHeader("Actions", anchor: .actions)
+            sectionHeader("Tasks", anchor: .actions)
         } footer: {
             Text("Tap a suggestion to check its source. Confirm it to create a task.")
         }
     }
 
+    /// One task as its own paper card: status and triage chips, the item
+    /// text, the verbatim evidence quote, and the shared source anchor that
+    /// jumps to the exact cited line. Confirmed and done states carry the
+    /// success tone; a corrected citation keeps its explicit verify flag.
     private func actionItemRow(
         _ item: ProposedActionItem,
         in meeting: MeetingRecord,
@@ -1462,17 +1629,17 @@ struct BetaMeetingView: View {
             HStack(spacing: 8) {
                 Label(item.confirmed ? "Confirmed" : "Suggestion", systemImage: item.confirmed ? "checkmark.circle.fill" : "lightbulb")
                     .font(.subheadline.weight(.semibold))
-                    .foregroundStyle(item.confirmed ? PopiStyle.jade : PopiStyle.secondaryInk)
+                    .foregroundStyle(item.confirmed ? PopiStyle.success : PopiStyle.secondaryInk)
                 Text(assignmentTitle(item.displayAssignment))
                     .font(.caption2.weight(.semibold))
                     .padding(.horizontal, 6)
                     .padding(.vertical, 2)
-                    .background(Capsule().fill(PopiStyle.canvas))
+                    .background(Capsule().fill(PopiStyle.accentWash))
                     .foregroundStyle(PopiStyle.secondaryInk)
                 if item.isCompleted {
                     Label("Done", systemImage: "checkmark.seal.fill")
                         .font(.caption2.weight(.semibold))
-                        .foregroundStyle(PopiStyle.jade)
+                        .foregroundStyle(PopiStyle.success)
                 }
             }
             Text(item.text)
@@ -1500,24 +1667,12 @@ struct BetaMeetingView: View {
                 reviewBanner(review)
             }
             if let segment = lookup.segment(for: item.sourceID) {
-                Button {
-                    // Source taps move the stable citation mark to the exact
-                    // existing transcript row; the id is the segment's anchor.
-                    reveal(item.sourceID, with: scroll)
-                } label: {
-                    Label(
-                        segment.displayStamp.map { "Cited line \($0)" } ?? "Cited line",
-                        systemImage: "arrow.down.circle"
-                    )
-                    .font(.caption)
-                }
-                .foregroundStyle(PopiStyle.jade)
-                .buttonStyle(.borderless)
+                citedLineAnchor(for: segment, id: item.sourceID, scroll: scroll)
             }
             if lookup.isStaleActionItem(item) {
                 Label("The cited line was corrected — verify this item.", systemImage: "exclamationmark.triangle")
                     .font(.caption2)
-                    .foregroundStyle(.orange)
+                    .foregroundStyle(PopiStyle.warning)
             }
             HStack {
                 if !item.confirmed {
@@ -1546,7 +1701,8 @@ struct BetaMeetingView: View {
             }
             .font(.caption)
         }
-        .padding(.vertical, 4)
+        .hootzPanel()
+        .meetingRow()
     }
 
     /// A changed deadline or a cancellation is shown on the confirmed item it
@@ -1566,7 +1722,7 @@ struct BetaMeetingView: View {
                 .italic()
         }
         .font(.caption2)
-        .foregroundStyle(.orange)
+        .foregroundStyle(PopiStyle.warning)
         .fixedSize(horizontal: false, vertical: true)
     }
 
@@ -1592,9 +1748,12 @@ struct BetaMeetingView: View {
 
     // MARK: - Calendar events (M7)
 
-    /// Deterministic, reviewable event suggestions. Re-scanned on open (see the
-    /// `.task` above) and by the explicit button here. Confirmation is a local
-    /// decision only: no calendar write happens in this build.
+    /// Reviewable dated-event suggestions: model output from the unified
+    /// summarizer and stored legacy spotter suggestions alike. The automatic
+    /// scan above only runs when nothing is stored (it must never overwrite
+    /// unconfirmed model output); the explicit button here stays the on-demand
+    /// rescan. Confirmation is a local decision only: no calendar write
+    /// happens in this build.
     private func eventsSection(
         for meeting: MeetingRecord,
         lookup: MeetingReadLookup,
@@ -1615,17 +1774,21 @@ struct BetaMeetingView: View {
                         suggestions.isEmpty ? "Find dated events" : "Scan again for events",
                         systemImage: "calendar.badge.plus"
                     )
-                    .font(.subheadline)
+                    .font(.subheadline.weight(.semibold))
+                    .frame(minHeight: 44, alignment: .leading)
+                    .contentShape(Rectangle())
                 }
                 .foregroundStyle(PopiStyle.jade)
                 .buttonStyle(.borderless)
                 .disabled(probe.recording)
+                .meetingRow()
             }
             if suggestions.isEmpty {
                 Text("No dated events found.")
                     .font(.footnote)
                     .foregroundStyle(PopiStyle.secondaryInk)
                     .fixedSize(horizontal: false, vertical: true)
+                    .meetingRow()
             }
             ForEach(suggestions) { suggestion in
                 eventRow(suggestion, in: meeting, lookup: lookup, scroll: scroll)
@@ -1637,6 +1800,9 @@ struct BetaMeetingView: View {
         }
     }
 
+    /// One dated event as its own paper card: status chip, the stored
+    /// sentence, the resolved "When" line, the verbatim evidence quote, and
+    /// the shared source anchor that jumps to the exact cited line.
     private func eventRow(
         _ suggestion: CalendarEventSuggestion,
         in meeting: MeetingRecord,
@@ -1649,7 +1815,7 @@ struct BetaMeetingView: View {
                 systemImage: suggestion.confirmed ? "checkmark.circle.fill" : "calendar.badge.plus"
             )
             .font(.subheadline.weight(.semibold))
-            .foregroundStyle(suggestion.confirmed ? PopiStyle.jade : PopiStyle.secondaryInk)
+            .foregroundStyle(suggestion.confirmed ? PopiStyle.success : PopiStyle.secondaryInk)
 
             Text(suggestion.title)
                 .font(.subheadline)
@@ -1657,7 +1823,7 @@ struct BetaMeetingView: View {
                 .textSelection(.enabled)
 
             Text(eventWhenText(suggestion))
-                .font(.caption)
+                .font(.caption.monospacedDigit())
                 .foregroundStyle(PopiStyle.secondaryInk)
 
             Text("“\(suggestion.sourceText)”")
@@ -1672,21 +1838,11 @@ struct BetaMeetingView: View {
                     systemImage: "exclamationmark.triangle"
                 )
                 .font(.caption2)
-                .foregroundStyle(.orange)
+                .foregroundStyle(PopiStyle.warning)
             }
 
             if let segment = lookup.segment(for: suggestion.sourceID) {
-                Button {
-                    reveal(suggestion.sourceID, with: scroll)
-                } label: {
-                    Label(
-                        segment.displayStamp.map { "Cited line \($0)" } ?? "Cited line",
-                        systemImage: "arrow.down.circle"
-                    )
-                    .font(.caption)
-                }
-                .foregroundStyle(PopiStyle.jade)
-                .buttonStyle(.borderless)
+                citedLineAnchor(for: segment, id: suggestion.sourceID, scroll: scroll)
             }
 
             HStack {
@@ -1713,7 +1869,8 @@ struct BetaMeetingView: View {
             }
             .font(.caption)
         }
-        .padding(.vertical, 4)
+        .hootzPanel()
+        .meetingRow()
     }
 
     /// One "When" line. A date with no stated time says so instead of showing
@@ -1756,17 +1913,21 @@ struct BetaMeetingView: View {
                             : (facts.isEmpty ? "Read memories from this meeting" : "Read memories again"),
                         systemImage: "sparkles"
                     )
-                    .font(.subheadline)
+                    .font(.subheadline.weight(.semibold))
+                    .frame(minHeight: 44, alignment: .leading)
+                    .contentShape(Rectangle())
                 }
                 .foregroundStyle(PopiStyle.jade)
                 .buttonStyle(.borderless)
                 .disabled(extractingFacts || probe.recording)
+                .meetingRow()
             }
             if let factsNotice {
                 Text(factsNotice)
                     .font(.footnote)
                     .foregroundStyle(PopiStyle.secondaryInk)
                     .fixedSize(horizontal: false, vertical: true)
+                    .meetingRow()
             }
             ForEach(facts) { fact in
                 memoryRow(fact, in: meeting, lookup: lookup)
@@ -1776,6 +1937,9 @@ struct BetaMeetingView: View {
         }
     }
 
+    /// One memory fact as its own paper card: category and review state in
+    /// the margin, the fact text, and the explicit verify flag when its
+    /// cited line was corrected. Confirmed facts carry the success tone.
     private func memoryRow(
         _ fact: MemoryFact,
         in meeting: MeetingRecord,
@@ -1788,8 +1952,8 @@ struct BetaMeetingView: View {
                     .foregroundStyle(PopiStyle.secondaryInk)
                 Spacer(minLength: 8)
                 Text(memoryStateTitle(fact.state))
-                    .font(.caption2)
-                    .foregroundStyle(fact.state == .confirmed ? PopiStyle.jade : PopiStyle.secondaryInk)
+                    .font(.caption2.weight(.semibold))
+                    .foregroundStyle(fact.state == .confirmed ? PopiStyle.success : PopiStyle.secondaryInk)
             }
             Text(fact.text)
                 .font(.subheadline)
@@ -1798,10 +1962,11 @@ struct BetaMeetingView: View {
             if lookup.isStaleMemoryFact(fact, meetingID: meeting.id), fact.evidence != nil {
                 Label("The cited line was corrected — verify this memory.", systemImage: "exclamationmark.triangle")
                     .font(.caption2)
-                    .foregroundStyle(.orange)
+                    .foregroundStyle(PopiStyle.warning)
             }
         }
-        .padding(.vertical, 4)
+        .hootzPanel()
+        .meetingRow()
         .accessibilityElement(children: .combine)
         .accessibilityLabel("\(memoryCategoryTitle(fact.category)) memory, \(memoryStateTitle(fact.state)): \(fact.text)")
     }
@@ -1863,16 +2028,19 @@ struct BetaMeetingView: View {
                         .font(.footnote)
                         .foregroundStyle(PopiStyle.secondaryInk)
                         .fixedSize(horizontal: false, vertical: true)
+                        .meetingRow()
                 } else {
                     Text("No speaker labels saved.")
                         .font(.footnote)
                         .foregroundStyle(PopiStyle.secondaryInk)
                         .fixedSize(horizontal: false, vertical: true)
+                        .meetingRow()
                 }
                 // Only renders while the completed job's audio is retained.
                 retranscriptionMenu(for: meeting)
-                    .font(.subheadline)
+                    .font(.subheadline.weight(.semibold))
                     .foregroundStyle(PopiStyle.jade)
+                    .meetingRow()
             }
             if meeting.hasTranscriptText {
                 Button {
@@ -1884,16 +2052,21 @@ struct BetaMeetingView: View {
                             : (references.isEmpty ? "Find people" : "Find people again"),
                         systemImage: "person.2"
                     )
-                    .font(.subheadline)
+                    .font(.subheadline.weight(.semibold))
+                    .frame(minHeight: 44, alignment: .leading)
+                    .contentShape(Rectangle())
                 }
                 .foregroundStyle(PopiStyle.jade)
                 .buttonStyle(.borderless)
                 .disabled(findingPeople || probe.recording)
+                .meetingRow()
             }
             if let peopleNotice {
                 Text(peopleNotice)
                     .font(.footnote)
                     .foregroundStyle(PopiStyle.secondaryInk)
+                    .fixedSize(horizontal: false, vertical: true)
+                    .meetingRow()
             }
             ForEach(references) { reference in
                 personRow(reference, in: meeting, lookup: lookup, scroll: scroll)
@@ -1915,10 +2088,10 @@ struct BetaMeetingView: View {
         }
     }
 
-    /// One anonymous speaker with the visible rename control. The button opens
-    /// the same naming alert as the transcript chip, so both write through
-    /// `probe.setSpeakerName(meetingID:ordinal:name:)`; the transcript text is
-    /// never rewritten.
+    /// One anonymous speaker as a paper card with the visible rename control.
+    /// The button opens the same naming alert as the transcript chip, so both
+    /// write through `probe.setSpeakerName(meetingID:ordinal:name:)`; the
+    /// transcript text is never rewritten.
     private func speakerRow(ordinal: Int, in meeting: MeetingRecord) -> some View {
         let label = meeting.speakerLabel(ordinal: ordinal)
         let lineCount = (meeting.speakerTurns ?? [])
@@ -1942,16 +2115,20 @@ struct BetaMeetingView: View {
                 speakerNameDraft = meeting.speakerName(ordinal: ordinal) ?? ""
                 namingSpeaker = ordinal
             }
-            .font(.subheadline)
+            .font(.subheadline.weight(.semibold))
             .foregroundStyle(PopiStyle.jade)
             .buttonStyle(.borderless)
             .frame(minHeight: 44)
             .accessibilityLabel("Rename \(label)")
             .accessibilityHint("Give this anonymous speaker a name. The transcript text is unchanged.")
         }
-        .padding(.vertical, 4)
+        .hootzPanel()
+        .meetingRow()
     }
 
+    /// One person reference as a paper card: the stored display name and
+    /// relation, named-turn count, and up to three source anchors to the
+    /// exact cited lines (with a count when more exist).
     private func personRow(
         _ reference: PersonReference,
         in meeting: MeetingRecord,
@@ -1975,17 +2152,7 @@ struct BetaMeetingView: View {
                     .foregroundStyle(PopiStyle.secondaryInk)
             }
             ForEach(citations.prefix(3)) { segment in
-                Button {
-                    reveal(segment.id, with: scroll)
-                } label: {
-                    Label(
-                        segment.displayStamp.map { "Cited line \($0)" } ?? "Cited line",
-                        systemImage: "arrow.down.circle"
-                    )
-                    .font(.caption)
-                }
-                .foregroundStyle(PopiStyle.jade)
-                .buttonStyle(.borderless)
+                citedLineAnchor(for: segment, id: segment.id, scroll: scroll)
             }
             if citations.count > 3 {
                 Text("+\(citations.count - 3) more cited line\(citations.count - 3 == 1 ? "" : "s")")
@@ -1993,7 +2160,8 @@ struct BetaMeetingView: View {
                     .foregroundStyle(PopiStyle.secondaryInk)
             }
         }
-        .padding(.vertical, 4)
+        .hootzPanel()
+        .meetingRow()
     }
 
     private func relationTitle(_ relation: PersonRelation) -> String {
@@ -2019,6 +2187,9 @@ struct BetaMeetingView: View {
 
     // MARK: - Linked notes
 
+    /// Supplementary rows in the notebook's reading style: a ruled list of
+    /// the notes linked to this document, plus the create-linked-note
+    /// control (same sheet and same link target as before).
     private func linkedNotesSection(for meeting: MeetingRecord) -> some View {
         let notes = probe.notes.filter { $0.links.contains(MemoryLink(kind: .meeting, id: meetingID)) }
         return Section {
@@ -2027,13 +2198,16 @@ struct BetaMeetingView: View {
                     BetaNoteDetail(noteID: note.id, probe: probe)
                 } label: {
                     Label(note.title, systemImage: "doc.text")
+                        .font(.subheadline)
                         .foregroundStyle(PopiStyle.ink)
                 }
+                .ruledMeetingRow()
             }
             if notes.isEmpty {
                 Text("No linked notes yet.")
                     .font(.subheadline)
                     .foregroundStyle(PopiStyle.secondaryInk)
+                    .ruledMeetingRow()
             }
             Button {
                 newNote = NoteRecord(
@@ -2042,10 +2216,13 @@ struct BetaMeetingView: View {
                 )
             } label: {
                 Label("Create linked note", systemImage: "link.badge.plus")
-                    .font(.subheadline)
+                    .font(.subheadline.weight(.semibold))
+                    .frame(minHeight: 44, alignment: .leading)
+                    .contentShape(Rectangle())
             }
             .foregroundStyle(PopiStyle.jade)
             .buttonStyle(.borderless)
+            .meetingRow()
         } header: {
             sectionHeader("Linked notes", anchor: .notes)
         }
@@ -2061,6 +2238,9 @@ struct BetaMeetingView: View {
     /// neighbour. Parallel language rows stay in the same turn only when the
     /// stored evidence attributes them to the same turn; otherwise they remain
     /// visible as separate turns. Nothing is merged, re-ranked, or dropped.
+    ///
+    /// This is the document's separate evidence mode: a ruled reading page,
+    /// never merged into the Summary card above it.
     private func transcriptSection(
         for meeting: MeetingRecord,
         lookup: MeetingReadLookup
@@ -2077,14 +2257,19 @@ struct BetaMeetingView: View {
                         stamp.map { "Undo last correction (\($0))" } ?? "Undo last correction",
                         systemImage: "arrow.uturn.backward"
                     )
-                    .font(.subheadline)
+                    .font(.subheadline.weight(.semibold))
+                    .frame(minHeight: 44, alignment: .leading)
+                    .contentShape(Rectangle())
                 }
                 .foregroundStyle(PopiStyle.jade)
                 .buttonStyle(.borderless)
+                .meetingRow()
             }
             if rows.isEmpty {
                 Text("No final speech recognized.")
+                    .font(.subheadline)
                     .foregroundStyle(PopiStyle.secondaryInk)
+                    .meetingRow()
             } else if !meeting.hasSpeakerTurns {
                 // Old sessions have no durable turn evidence. Say so instead
                 // of implying one speaker, and keep every line unattributed.
@@ -2095,6 +2280,7 @@ struct BetaMeetingView: View {
                 .font(.footnote)
                 .foregroundStyle(PopiStyle.secondaryInk)
                 .fixedSize(horizontal: false, vertical: true)
+                .meetingRow()
             }
             ForEach(groups) { group in
                 turnHeaderRow(group, in: meeting)
@@ -2143,40 +2329,63 @@ struct BetaMeetingView: View {
     /// One turn header. Attributed turns lead with the confirmed name, else the
     /// anonymous ordinal, plus "0:00–0:25" only when a real end exists for
     /// every timed row. An unattributed run is labelled only as unattributed —
-    /// no speaker is invented for it.
+    /// no speaker is invented for it. Hootz 2.0 gives the turn band its own
+    /// visual hierarchy on the ruled page: a hairline rule above, the speaker
+    /// name at reading weight, and the turn's real time range trailing in
+    /// monospaced digits.
     private func turnHeaderRow(_ group: TranscriptTurnGroup, in meeting: MeetingRecord) -> some View {
-        Text(turnHeaderText(group, in: meeting))
-            .font(.caption.weight(.semibold))
-            .foregroundStyle(
-                group.speakerTurnID == nil ? PopiStyle.secondaryInk : PopiStyle.jade
-            )
-            .frame(maxWidth: .infinity, alignment: .leading)
-            .padding(.top, 8)
-            .listRowSeparator(.hidden)
-            .listRowBackground(PopiStyle.canvas)
+        VStack(alignment: .leading, spacing: 2) {
+            Rectangle()
+                .fill(PopiStyle.rule)
+                .frame(height: 0.5)
+                .accessibilityHidden(true)
+            HStack(alignment: .firstTextBaseline, spacing: 8) {
+                Text(turnSpeakerLabel(group, in: meeting))
+                    .font(.subheadline.weight(.semibold))
+                    .foregroundStyle(
+                        group.speakerTurnID == nil ? PopiStyle.secondaryInk : PopiStyle.jade
+                    )
+                Spacer(minLength: 8)
+                if let range = turnRangeText(group) {
+                    Text(range)
+                        .font(.caption.monospacedDigit())
+                        .foregroundStyle(PopiStyle.secondaryInk)
+                }
+            }
+            .accessibilityElement(children: .combine)
+        }
+        .padding(.top, 10)
+        .meetingRow(top: 10, bottom: 0)
     }
 
-    private func turnHeaderText(_ group: TranscriptTurnGroup, in meeting: MeetingRecord) -> String {
-        let label: String
+    /// The turn's attribution label: the confirmed name for its ordinal, the
+    /// turn's own stored label, or — for a run with no speaker evidence at
+    /// all — "Unattributed".
+    private func turnSpeakerLabel(_ group: TranscriptTurnGroup, in meeting: MeetingRecord) -> String {
         if let ordinal = group.speakerOrdinal {
-            label = meeting.speakerLabel(ordinal: ordinal)
-        } else if group.speakerTurnID != nil {
-            label = group.rows.first?.segment.speakerLabel ?? "Speaker"
-        } else {
-            label = "Unattributed"
+            return meeting.speakerLabel(ordinal: ordinal)
         }
-        // Unattributed lines already carry their own stamps on each row, so
-        // the run header stays purely about attribution.
-        guard group.speakerTurnID != nil else { return label }
+        if group.speakerTurnID != nil {
+            return group.rows.first?.segment.speakerLabel ?? "Speaker"
+        }
+        return "Unattributed"
+    }
+
+    /// The turn's real time range: a start–end pair only when every timed row
+    /// carried a real end, else the start alone. Unattributed lines already
+    /// carry their own stamps on each row, so their header stays purely about
+    /// attribution and returns nil.
+    private func turnRangeText(_ group: TranscriptTurnGroup) -> String? {
+        guard group.speakerTurnID != nil else { return nil }
         guard let start = group.start,
-              let startText = TranscriptTiming.clockString(start) else { return label }
+              let startText = TranscriptTiming.clockString(start) else { return nil }
         if group.everyTimedRowHasEnd,
            let end = group.end,
            end > start,
            let endText = TranscriptTiming.clockString(end) {
-            return "\(label) · \(startText)–\(endText)"
+            return "\(startText)–\(endText)"
         }
-        return "\(label) · \(startText)"
+        return startText
     }
 
     /// One transcript line. The row id is the segment's stable citation
@@ -2223,6 +2432,7 @@ struct BetaMeetingView: View {
         }
         .padding(.vertical, 4)
         .id(segment.id)
+        .listRowInsets(EdgeInsets(top: 0, leading: 20, bottom: 0, trailing: 20))
         .listRowSeparator(.hidden)
         .listRowBackground(
             isCited
@@ -2286,10 +2496,10 @@ struct BetaMeetingView: View {
             if isUnclear {
                 Text("unclear")
                     .font(.caption2.weight(.semibold))
-                    .foregroundStyle(.orange)
+                    .foregroundStyle(PopiStyle.warning)
                     .padding(.horizontal, 6)
                     .padding(.vertical, 1)
-                    .background(Color.orange.opacity(0.14), in: Capsule())
+                    .background(PopiStyle.warning.opacity(0.14), in: Capsule())
                     .accessibilityLabel("You marked this line unclear. Its words were not guessed or rewritten.")
             }
             if let ordinal = segment.speakerOrdinal {
@@ -2333,7 +2543,7 @@ struct BetaMeetingView: View {
                     .contentShape(Rectangle())
             }
             .buttonStyle(.borderless)
-            .foregroundStyle(isUnclear ? Color.orange : PopiStyle.secondaryInk)
+            .foregroundStyle(isUnclear ? PopiStyle.warning : PopiStyle.secondaryInk)
             .accessibilityLabel(isUnclear
                 ? "Remove the unclear mark from this line"
                 : "Flag this line as unclear")
@@ -2419,6 +2629,31 @@ struct BetaMeetingView: View {
     private func perform(_ action: () throws -> Void) {
         do { try action() }
         catch { errorMessage = error.localizedDescription }
+    }
+}
+
+/// Row treatments for the meeting document. The page keeps one set of outer
+/// margins (20 pt, the Library's generous rhythm); panels and reading rows
+/// manage their own inner padding, so these helpers only place a row on the
+/// canvas and choose whether its separator is hidden (a panel separates
+/// itself) or a hairline rule (reading rows).
+private extension View {
+    /// A canvas-backed row for panel and reading content: hidden separator,
+    /// the document's outer margins. Vertical spacing comes from the row's
+    /// own padding plus the default 4-point breathing room.
+    func meetingRow(top: CGFloat = 4, bottom: CGFloat = 4) -> some View {
+        listRowInsets(EdgeInsets(top: top, leading: 20, bottom: bottom, trailing: 20))
+            .listRowSeparator(.hidden)
+            .listRowBackground(PopiStyle.canvas)
+    }
+
+    /// A canvas-backed reading row separated from its neighbours by a
+    /// hairline rule: used by the supplementary list-like sections (linked
+    /// notes, recording history) where rows flow without cards.
+    func ruledMeetingRow() -> some View {
+        listRowInsets(EdgeInsets(top: 8, leading: 20, bottom: 8, trailing: 20))
+            .listRowSeparatorTint(PopiStyle.rule)
+            .listRowBackground(PopiStyle.canvas)
     }
 }
 

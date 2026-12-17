@@ -63,7 +63,7 @@ if [[ $# -lt 1 || $# -gt 2 ]]; then
 fi
 
 source_dir="$(cd "$(dirname "$0")" && pwd)"
-build="${2:-21}"
+build="${2:-41}"
 if [[ ! "$build" =~ ^[1-9][0-9]{1,3}$ ]]; then
     echo "Build number must be an integer from 10 to 9999." >&2
     exit 2
@@ -456,8 +456,13 @@ fi
     echo "Widget extension CFBundleVersion does not match app build $build (found: $(plutil_extract "$appex/Info.plist" CFBundleVersion))" >&2
     exit 1
 }
-[[ "$(plutil_extract "$appex/Info.plist" CFBundleShortVersionString)" == "1.0" ]] || {
-    echo "Widget extension CFBundleShortVersionString does not match the app (1.0)" >&2
+marketing_version="$(plutil_extract "$app/Info.plist" CFBundleShortVersionString)"
+[[ "$marketing_version" =~ ^[0-9]+[.][0-9]+([.][0-9]+)?$ ]] || {
+    echo "The app has no valid CFBundleShortVersionString (found: $marketing_version)" >&2
+    exit 1
+}
+[[ "$(plutil_extract "$appex/Info.plist" CFBundleShortVersionString)" == "$marketing_version" ]] || {
+    echo "Widget extension CFBundleShortVersionString does not match the app ($marketing_version)" >&2
     exit 1
 }
 [[ "$(plutil_extract "$appex/Info.plist" MinimumOSVersion)" == "27.0" ]] || {
@@ -589,6 +594,10 @@ fi
     echo "$name does not install with the Hootz display name" >&2
     exit 1
 }
+[[ "$(plutil_extract "$archived_plist" CFBundleShortVersionString)" == "$marketing_version" ]] || {
+    echo "$name does not install with Hootz version $marketing_version" >&2
+    exit 1
+}
 [[ "$(plutil_extract "$archived_plist" CFBundleIcons.CFBundlePrimaryIcon.CFBundleIconName)" == "AppIcon" ]] || {
     echo "$name does not declare AppIcon as its primary icon" >&2
     exit 1
@@ -617,6 +626,10 @@ fi
 }
 [[ "$(plutil_extract "$archived_appex_plist" CFBundleVersion)" == "$build" ]] || {
     echo "$name archives a widget extension whose CFBundleVersion does not match build $build" >&2
+    exit 1
+}
+[[ "$(plutil_extract "$archived_appex_plist" CFBundleShortVersionString)" == "$marketing_version" ]] || {
+    echo "$name archives a widget extension whose version does not match Hootz $marketing_version" >&2
     exit 1
 }
 if ! /usr/bin/unzip -p "$archive_dir/$name" \

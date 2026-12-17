@@ -55,8 +55,26 @@ import FoundationModels
 /// answer parser rejects it, the same evidence is presented as cited
 /// grounded excerpts instead of a dead end, while genuine no-evidence and
 /// unsupported-claim abstentions stay notices.
+///
+/// Build 40 restyles the screen for the indigo field notebook with no
+/// behavioral change: a shared page header, a paper composer panel with a
+/// prominent indigo Ask action, chips on the accent wash, the answer,
+/// evidence and saved chat turns as paper cards, and the shared
+/// success/warning palette for review and attention states. Retrieval,
+/// scopes, chat history, guardrails, launch arguments and keyboard dismissal
+/// are untouched. The new optional `startsInSearch` initializer flag is
+/// presentation-only: a library/Archive entry point can open this screen as
+/// a keyword-search destination — the header, field placeholder and title
+/// read as search, the composer takes focus, and the Ask starter prompts
+/// stay hidden — while every data path stays exactly the same.
 struct BetaSearchView: View {
     let probe: SpeechProbe
+    /// Presentation-only entry mode (Build 40): true opens this screen as
+    /// the library's keyword-search destination instead of the Assistant's
+    /// ask-first page. It never changes retrieval, filters, scopes, chat
+    /// history or guardrails — only the opening header, placeholder, title
+    /// and initial focus.
+    let startsInSearch: Bool
     /// Set by the authenticated Siri route (or any deep link): a non-empty
     /// question is consumed, written into the composer and submitted once the
     /// scene is active. The binding is cleared after the view takes it.
@@ -125,9 +143,14 @@ struct BetaSearchView: View {
         "What do my notes say about the launch?"
     ]
 
-    init(probe: SpeechProbe, pendingQuestion: Binding<String?> = .constant(nil)) {
+    init(
+        probe: SpeechProbe,
+        pendingQuestion: Binding<String?> = .constant(nil),
+        startsInSearch: Bool = false
+    ) {
         self.probe = probe
         self._pendingQuestion = pendingQuestion
+        self.startsInSearch = startsInSearch
     }
 
     private static let launchQueryArgument = "--hootz-query="
@@ -203,8 +226,8 @@ struct BetaSearchView: View {
         var tint: Color {
             switch self {
             case .insufficientEvidence: return PopiStyle.secondaryInk
-            case .modelUnavailable: return .orange
-            case .ungrounded: return .red
+            case .modelUnavailable: return PopiStyle.warning
+            case .ungrounded: return PopiStyle.warning
             }
         }
     }
@@ -276,7 +299,7 @@ struct BetaSearchView: View {
                 if let chatNotice {
                     Text(chatNotice)
                         .font(.caption2)
-                        .foregroundStyle(.orange)
+                        .foregroundStyle(PopiStyle.warning)
                 }
                 processingRow
                 secondaryControls
@@ -331,7 +354,7 @@ struct BetaSearchView: View {
                 } header: {
                     sectionHeader(trimmed.isEmpty ? "In this filter" : "Results")
                 }
-            } else if initial {
+            } else if initial, !startsInSearch {
                 quickPromptsSection
             }
 
@@ -370,13 +393,14 @@ struct BetaSearchView: View {
         .listStyle(.plain)
         .scrollContentBackground(.hidden)
         .background(PopiStyle.canvas)
-        .navigationTitle("Ask")
+        .navigationTitle(navigationTitleKey)
         .navigationDestination(for: Route.self) { route in
             destination(for: route)
         }
         .task {
             handleLaunchArgumentsIfNeeded()
             consumePendingQuestionIfPossible()
+            focusComposerForSearchEntry()
         }
         .task(id: scenePhase) {
             consumePendingQuestionIfPossible()
@@ -463,19 +487,39 @@ struct BetaSearchView: View {
 
     // MARK: - Calm initial state
 
+    /// The page heading follows the entry point: the Assistant tab opens on
+    /// asking; a search entry (Archive) opens on keyword search. Everything
+    /// below the heading is identical in both modes.
     private var askWelcome: some View {
-        VStack(alignment: .leading, spacing: 6) {
-            Text("Ask your memory")
-                .font(.title2.weight(.semibold))
-                .foregroundStyle(PopiStyle.ink)
-            Text("Questions in English or Mandarin. Answers cite the exact moment.")
-                .font(.subheadline)
-                .foregroundStyle(PopiStyle.secondaryInk)
-                .fixedSize(horizontal: false, vertical: true)
+        Group {
+            if startsInSearch {
+                HootzPageHeader(
+                    kicker: "Assistant",
+                    title: "Search meetings and notes",
+                    subtitle: "Type a few words. Matching passages from your transcripts, notes, memories and tasks appear as you type.",
+                    symbol: "magnifyingglass"
+                )
+            } else {
+                HootzPageHeader(
+                    kicker: "Assistant",
+                    title: "Ask your memory",
+                    subtitle: "Questions in English or Mandarin. Answers cite the exact moment.",
+                    symbol: "sparkles"
+                )
+            }
         }
-        .padding(.top, 4)
-        .padding(.bottom, 2)
-        .accessibilityElement(children: .combine)
+    }
+
+    /// A search entry opens with the composer focused so typing can start
+    /// immediately. It never steals focus from a Siri/deep-link question or
+    /// a launch-argument query already in the field.
+    private func focusComposerForSearchEntry() {
+        guard startsInSearch,
+              query.isEmpty,
+              pendingQuestion == nil,
+              queuedPendingQuestion == nil
+        else { return }
+        isQueryFieldFocused = true
     }
 
     private func showsInitialState(trimmed: String) -> Bool {
@@ -515,6 +559,7 @@ struct BetaSearchView: View {
                     .accessibilityLabel("Ask: \(prompt)")
                 }
             }
+            .hootzPanel()
             .listRowBackground(PopiStyle.canvas)
             .listRowSeparator(.hidden)
         }
@@ -550,10 +595,10 @@ struct BetaSearchView: View {
 
     private var secondaryControlsLabel: String {
         var parts = activeFilters.chipLabels
-        if scopeOverride != nil { parts.append("Scope: \(scopeChipTitle)") }
+        if scopeOverride != nil { parts.append("Ask in: \(scopeChipTitle)") }
         if !probe.chatSessions.isEmpty { parts.append("Chats (\(probe.chatSessions.count))") }
-        if parts.isEmpty { return "Filters & chats" }
-        return "Filters & chats · " + parts.joined(separator: " · ")
+        if parts.isEmpty { return "Scope, filters & chats" }
+        return "Scope, filters & chats · " + parts.joined(separator: " · ")
     }
 
     // MARK: - Siri / deep-link pending question
@@ -593,8 +638,9 @@ struct BetaSearchView: View {
 
     // MARK: - Field and Ask
 
-    /// The field and the explicit Ask action sit together. At accessibility
-    /// sizes they stack so neither label is squeezed.
+    /// The field and the explicit Ask action sit together: the question
+    /// types on a paper panel, and Ask is the indigo primary action beside
+    /// it. At accessibility sizes they stack so neither label is squeezed.
     @ViewBuilder
     private var searchControls: some View {
         if dynamicTypeSize.isAccessibilitySize {
@@ -610,19 +656,50 @@ struct BetaSearchView: View {
         }
     }
 
+    /// Placeholder follows the entry point: ask-first on the Assistant tab,
+    /// keyword search for a search entry.
+    private var fieldPlaceholder: LocalizedStringKey {
+        if startsInSearch {
+            return "Search meetings and notes"
+        }
+        return "Ask about meetings, notes and tasks"
+    }
+
+    /// The bar title matches the entry point: the Assistant tab opens on
+    /// asking, a search entry (Archive) opens on keyword search.
+    private var navigationTitleKey: LocalizedStringKey {
+        if startsInSearch {
+            return "Search"
+        }
+        return "Ask"
+    }
+
+    private var fieldAccessibilityLabel: String {
+        if startsInSearch {
+            return "Search meetings and notes"
+        }
+        return "Ask about meetings, notes and tasks"
+    }
+
     private var searchField: some View {
         HStack(spacing: 8) {
             Image(systemName: "magnifyingglass")
                 .font(.subheadline)
                 .foregroundStyle(PopiStyle.jade)
                 .accessibilityHidden(true)
-            TextField("Ask about meetings, notes and tasks", text: $query)
+            TextField(fieldPlaceholder, text: $query)
                 .textFieldStyle(.plain)
                 .foregroundStyle(PopiStyle.ink)
-                .submitLabel(.search)
+                .submitLabel(startsInSearch ? .search : .send)
                 .focused($isQueryFieldFocused)
-                .onSubmit { ask() }
-                .accessibilityLabel("Ask about meetings, notes and tasks")
+                .onSubmit {
+                    if startsInSearch {
+                        isQueryFieldFocused = false
+                    } else {
+                        ask()
+                    }
+                }
+                .accessibilityLabel(fieldAccessibilityLabel)
                 .accessibilityHint("Type a question or keywords, then press Ask or return.")
             if !query.isEmpty {
                 Button {
@@ -630,18 +707,14 @@ struct BetaSearchView: View {
                 } label: {
                     Image(systemName: "xmark.circle.fill")
                         .foregroundStyle(PopiStyle.secondaryInk)
+                        .frame(minWidth: 30, minHeight: 30)
+                        .contentShape(Rectangle())
                 }
                 .buttonStyle(.borderless)
                 .accessibilityLabel("Clear search")
             }
         }
-        .padding(.horizontal, 14)
-        .padding(.vertical, 12)
-        .background(PopiStyle.canvas, in: RoundedRectangle(cornerRadius: 14, style: .continuous))
-        .overlay {
-            RoundedRectangle(cornerRadius: 14, style: .continuous)
-                .strokeBorder(PopiStyle.rule, lineWidth: 1)
-        }
+        .hootzPanel()
         .onGeometryChange(for: CGRect.self) { proxy in
             proxy.frame(in: .global)
         } action: { _, frame in
@@ -649,14 +722,20 @@ struct BetaSearchView: View {
         }
     }
 
+    /// The primary action: an indigo capsule, at least 44 points tall,
+    /// dimmed — never hidden — while it cannot run.
     private var askButton: some View {
         Button(action: ask) {
             Label(isThinking ? "Asking…" : "Ask", systemImage: "sparkles")
                 .font(.subheadline.weight(.semibold))
+                .foregroundStyle(PopiStyle.onAccent)
+                .padding(.horizontal, 18)
+                .frame(minHeight: 44)
+                .background(PopiStyle.jade, in: Capsule(style: .continuous))
+                .opacity(trimmedQuery.isEmpty || isThinking ? 0.45 : 1)
         }
-        .buttonStyle(.borderedProminent)
-        .tint(PopiStyle.jade)
-        .disabled(query.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty || isThinking)
+        .buttonStyle(.plain)
+        .disabled(trimmedQuery.isEmpty || isThinking)
         .accessibilityLabel(isThinking ? "Asking" : "Ask")
         .accessibilityHint("Answers from your saved records and cites each claim")
         .simultaneousGesture(keyboardDismissTap)
@@ -802,8 +881,10 @@ struct BetaSearchView: View {
         return probe.chatSession(sessionID)
     }
 
+    /// The readable name of the scope new questions search and save under —
+    /// "Whole library", a day, a meeting title, or a topic.
     private var scopeChipTitle: String {
-        chatScopeDisplayTitle(activeScope, meetings: probe.meetings)
+        friendlyChatScopeTitle(activeScope, meetings: probe.meetings)
     }
 
     /// Names the library already knows how to filter by: stored person
@@ -969,10 +1050,10 @@ struct BetaSearchView: View {
                 Button {
                     activeSheet = .scopePicker
                 } label: {
-                    filterChip("Chat scope: \(scopeChipTitle)", systemImage: "bubble.left.and.bubble.right")
+                    filterChip("Ask in: \(scopeChipTitle)", systemImage: "bubble.left.and.bubble.right")
                 }
                 .buttonStyle(.plain)
-                .accessibilityLabel("Chat scope: \(scopeChipTitle). Change chat scope")
+                .accessibilityLabel("Ask scope: \(scopeChipTitle). Change ask scope")
                 .accessibilityHint("Choose the whole library, a meeting or a topic for new questions")
 
                 Button {
@@ -1015,7 +1096,7 @@ struct BetaSearchView: View {
         .foregroundStyle(PopiStyle.jade)
         .padding(.horizontal, 9)
         .padding(.vertical, 5)
-        .background(PopiStyle.jade.opacity(0.12), in: Capsule())
+        .background(PopiStyle.accentWash, in: Capsule())
     }
 
     private func clearFilters() {
@@ -1063,6 +1144,7 @@ struct BetaSearchView: View {
                 ForEach(session.turns) { turn in
                     chatTurnRow(turn)
                         .listRowBackground(PopiStyle.canvas)
+                        .listRowSeparator(.hidden)
                 }
                 Button(role: .destructive) {
                     deleteCurrentChat()
@@ -1073,7 +1155,7 @@ struct BetaSearchView: View {
                 .buttonStyle(.borderless)
             } header: {
                 HStack {
-                    sectionHeader("This chat · \(chatScopeDisplayTitle(session.scope, meetings: probe.meetings))")
+                    sectionHeader("This chat · \(friendlyChatScopeTitle(session.scope, meetings: probe.meetings))")
                     Spacer()
                     if probe.chatSessions.count > 1 {
                         Button("All chats") { activeSheet = .chatHistory }
@@ -1089,16 +1171,18 @@ struct BetaSearchView: View {
         }
     }
 
+    /// One saved turn on a paper card: the question in quiet ink, the answer
+    /// as the readable text, and citations/staleness as the trailing facts.
     private func chatTurnRow(_ turn: ChatTurn) -> some View {
         let stale = turn.isStale(in: probe.meetings, notes: probe.notes, facts: probe.facts)
         return VStack(alignment: .leading, spacing: 5) {
             Text(turn.question)
-                .font(.subheadline.weight(.semibold))
-                .foregroundStyle(PopiStyle.ink)
+                .font(.footnote.weight(.semibold))
+                .foregroundStyle(PopiStyle.secondaryInk)
             if !turn.answer.isEmpty {
                 Text(turn.answer)
-                    .font(.footnote)
-                    .foregroundStyle(PopiStyle.secondaryInk)
+                    .font(.subheadline)
+                    .foregroundStyle(PopiStyle.ink)
                     .textSelection(.enabled)
             }
             HStack(spacing: 8) {
@@ -1108,8 +1192,11 @@ struct BetaSearchView: View {
                         .foregroundStyle(PopiStyle.secondaryInk)
                 } else if !turn.citations.isEmpty {
                     Text("\(turn.citations.count) citation\(turn.citations.count == 1 ? "" : "s")")
-                        .font(.caption2)
+                        .font(.caption2.weight(.medium))
                         .foregroundStyle(PopiStyle.jade)
+                        .padding(.horizontal, 6)
+                        .padding(.vertical, 2)
+                        .background(PopiStyle.accentWash, in: Capsule())
                 }
                 if stale {
                     Label(
@@ -1117,11 +1204,12 @@ struct BetaSearchView: View {
                         systemImage: "exclamationmark.triangle"
                     )
                     .font(.caption2)
-                    .foregroundStyle(.orange)
+                    .foregroundStyle(PopiStyle.warning)
                 }
             }
         }
-        .padding(.vertical, 2)
+        .frame(maxWidth: .infinity, alignment: .leading)
+        .hootzPanel()
     }
 
     private func deleteCurrentChat() {
@@ -1236,7 +1324,7 @@ struct BetaSearchView: View {
                                 .foregroundStyle(PopiStyle.jade)
                                 .padding(.horizontal, 8)
                                 .padding(.vertical, 3)
-                                .background(PopiStyle.jade.opacity(0.12), in: Capsule())
+                                .background(PopiStyle.accentWash, in: Capsule())
                         }
                     }
                 }
@@ -1245,7 +1333,7 @@ struct BetaSearchView: View {
                         .overlay { PopiStyle.rule }
                     Label("Changed or conflicting evidence", systemImage: "exclamationmark.triangle")
                         .font(.subheadline.weight(.semibold))
-                        .foregroundStyle(.orange)
+                        .foregroundStyle(PopiStyle.warning)
                     ForEach(answer.conflicts, id: \.self) { conflict in
                         VStack(alignment: .leading, spacing: 2) {
                             Text(conflict.notice)
@@ -1279,7 +1367,10 @@ struct BetaSearchView: View {
                         .foregroundStyle(PopiStyle.secondaryInk)
                 }
             }
-            .padding(.vertical, 6)
+            .frame(maxWidth: .infinity, alignment: .leading)
+            .hootzPanel()
+            .listRowBackground(PopiStyle.canvas)
+            .listRowSeparator(.hidden)
         } header: {
             sectionHeader(answer.isDirectReply ? "Ask" : "\(headline) for “\(answer.query)”")
         }
@@ -1918,14 +2009,14 @@ struct BetaSearchView: View {
                     .font(.subheadline.weight(.bold))
                     .foregroundStyle(PopiStyle.jade)
                     .frame(width: 24, height: 24)
-                    .background(Circle().fill(PopiStyle.jade.opacity(0.12)))
+                    .background(Circle().fill(PopiStyle.accentWash))
                 VStack(alignment: .leading, spacing: 3) {
                     Text(item.hit.title)
                         .font(.subheadline.weight(.semibold))
                         .foregroundStyle(PopiStyle.ink)
                     Text(item.hit.text)
                         .font(.footnote)
-                        .foregroundStyle(PopiStyle.secondaryInk)
+                        .foregroundStyle(PopiStyle.ink)
                         .lineLimit(3)
                     HStack(spacing: 8) {
                         Text(kindLabel)
@@ -1940,7 +2031,7 @@ struct BetaSearchView: View {
                                 .foregroundStyle(PopiStyle.jade)
                                 .padding(.horizontal, 6)
                                 .padding(.vertical, 2)
-                                .background(PopiStyle.jade.opacity(0.10), in: Capsule())
+                                .background(PopiStyle.accentWash, in: Capsule())
                         }
                         if let timestamp = item.hit.timestamp {
                             Text(timestamp)
@@ -1950,7 +2041,7 @@ struct BetaSearchView: View {
                         if !isCurrent {
                             Text("source changed")
                                 .font(.caption2)
-                                .foregroundStyle(.orange)
+                                .foregroundStyle(PopiStyle.warning)
                         }
                     }
                 }
@@ -2019,6 +2110,16 @@ struct BetaSearchView: View {
             }
         }
 
+        /// Review states read as status, not accent: confirmed is a success,
+        /// suggested needs attention, rejected stays quiet.
+        private func factStateTint(_ state: MemoryFactReviewState) -> Color {
+            switch state {
+            case .confirmed: return PopiStyle.success
+            case .suggested: return PopiStyle.warning
+            case .rejected: return PopiStyle.secondaryInk
+            }
+        }
+
         private func originLabel(_ source: MemoryFactSource?) -> String {
             guard let source else { return "No linked source" }
             switch source.kind {
@@ -2067,20 +2168,20 @@ struct BetaSearchView: View {
                     if isFact, let info = hit.fact {
                         Text(stateLabel(info.state))
                             .font(.caption2.weight(.medium))
-                            .foregroundStyle(info.state == .confirmed ? PopiStyle.jade : .orange)
+                            .foregroundStyle(factStateTint(info.state))
                         Text(originLabel(info.provenance))
                             .font(.caption2)
                             .foregroundStyle(PopiStyle.secondaryInk)
                         if !info.provenanceIsCurrent {
                             Text("Source changed")
                                 .font(.caption2)
-                                .foregroundStyle(.orange)
+                                .foregroundStyle(PopiStyle.warning)
                         }
                     }
                     if isTask, let task = hit.task {
                         Text(task.confirmed ? "Confirmed" : "Suggested")
                             .font(.caption2.weight(.medium))
-                            .foregroundStyle(task.confirmed ? PopiStyle.jade : .orange)
+                            .foregroundStyle(task.confirmed ? PopiStyle.success : PopiStyle.warning)
                         if let owner = task.owner {
                             Text("Owner: \(owner)")
                                 .font(.caption2)
@@ -2094,12 +2195,12 @@ struct BetaSearchView: View {
                         if task.completed {
                             Text("Done")
                                 .font(.caption2)
-                                .foregroundStyle(PopiStyle.jade)
+                                .foregroundStyle(PopiStyle.success)
                         }
                         if !task.provenanceIsCurrent {
                             Text("Source changed")
                                 .font(.caption2)
-                                .foregroundStyle(.orange)
+                                .foregroundStyle(PopiStyle.warning)
                         }
                     }
                     if let locale = hit.locale {
@@ -2145,6 +2246,14 @@ private func chatScopeDisplayTitle(_ scope: ChatScope, meetings: [MeetingRecord]
     }
 }
 
+/// The same scope in visible copy: the retrieval layer's own honest label
+/// ("Whole library", "Day …", "Meeting: …", "Topic: …") when available, with
+/// the display-title fallback for anything it does not name.
+private func friendlyChatScopeTitle(_ scope: ChatScope, meetings: [MeetingRecord]) -> String {
+    MemorySearch.askScopeLabel(scope, meetings: meetings)
+        ?? chatScopeDisplayTitle(scope, meetings: meetings)
+}
+
 /// Lists persisted chat sessions newest first and reopens one. It reads
 /// `probe.chatSessions` and deletes through `probe.deleteChatSession`; no new
 /// store fields are introduced.
@@ -2163,7 +2272,7 @@ private struct ChatHistoryBrowserSheet: View {
                 if let notice {
                     Text(notice)
                         .font(.caption)
-                        .foregroundStyle(.orange)
+                        .foregroundStyle(PopiStyle.warning)
                 }
                 if probe.chatSessions.isEmpty {
                     ContentUnavailableView(
@@ -2204,7 +2313,7 @@ private struct ChatHistoryBrowserSheet: View {
         let stale = session.hasStaleTurns(in: probe.meetings, notes: probe.notes, facts: probe.facts)
         return VStack(alignment: .leading, spacing: 4) {
             HStack(alignment: .firstTextBaseline) {
-                Text(chatScopeDisplayTitle(session.scope, meetings: probe.meetings))
+                Text(friendlyChatScopeTitle(session.scope, meetings: probe.meetings))
                     .font(.subheadline.weight(.semibold))
                     .foregroundStyle(PopiStyle.ink)
                 Spacer()
@@ -2224,7 +2333,7 @@ private struct ChatHistoryBrowserSheet: View {
                 if stale {
                     Label("Source changed", systemImage: "exclamationmark.triangle")
                         .font(.caption2)
-                        .foregroundStyle(.orange)
+                        .foregroundStyle(PopiStyle.warning)
                 }
             }
         }
@@ -2276,7 +2385,7 @@ private struct ChatScopePickerSheet: View {
                 Section("Follow search filters") {
                     choiceButton(
                         title: "Automatic",
-                        detail: "\(automaticScope.kindLabel): \(chatScopeDisplayTitle(automaticScope, meetings: probe.meetings))",
+                        detail: friendlyChatScopeTitle(automaticScope, meetings: probe.meetings),
                         selected: scopeOverride == nil
                     ) {
                         onSelect(nil)

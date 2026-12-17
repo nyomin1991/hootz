@@ -19,6 +19,13 @@ import SwiftUI
 // The shared controller (SpeechProbe with notes, saveNote, and deleteNote),
 // the record types (NoteRecord, MemoryKind, MemoryLink, MeetingRecord), and
 // BetaMeetingView are owned by the other beta files.
+//
+// Build 40 restyles both pages for the indigo field notebook with no
+// behavioral change: the tab root gains the shared page header and an inline
+// bar title, the search field and each note row sit on paper panels, and the
+// detail reads like a document (serif title, body on paper). Editing,
+// linking, navigation, delete/undo semantics and the local draft model are
+// untouched.
 
 // MARK: - Tab root
 
@@ -47,7 +54,12 @@ struct BetaNotesView: View {
             // only thing on screen instead of an orphan search field.
             if !sortedNotes.isEmpty {
                 Section {
+                    pageHeader
+                        .listRowBackground(PopiStyle.canvas)
+                        .listRowSeparator(.hidden)
                     searchField
+                        .listRowBackground(PopiStyle.canvas)
+                        .listRowSeparator(.hidden)
                 }
                 Section {
                     ForEach(results) { note in
@@ -56,12 +68,16 @@ struct BetaNotesView: View {
                         } label: {
                             noteRow(note)
                         }
+                        .listRowBackground(PopiStyle.canvas)
+                        .listRowSeparator(.hidden)
+                        .listRowInsets(EdgeInsets(top: 5, leading: 16, bottom: 5, trailing: 16))
                     }
                 }
             }
         }
         .listStyle(.plain)
         .scrollContentBackground(.hidden)
+        .scrollDismissesKeyboard(.interactively)
         .background(PopiStyle.canvas)
         .overlay {
             if probe.notes.isEmpty {
@@ -87,35 +103,54 @@ struct BetaNotesView: View {
             }
         }
         .navigationTitle("Notes")
+        .navigationBarTitleDisplayMode(.inline)
         .sheet(item: $draftNote) { draft in
             BetaNoteEditor(probe: probe, note: draft)
         }
     }
 
-    // Inline search field: the tab roots share the root NavigationStack, so
-    // .searchable here could fight other tabs' search registration.
+    /// Shared page heading; the navigation bar keeps the short "Notes" title
+    /// inline above it.
+    private var pageHeader: some View {
+        HootzPageHeader(
+            kicker: "Library tools",
+            title: "Notes",
+            subtitle: "Capture decisions and follow-ups, then link them to meetings and other notes.",
+            symbol: "note.text"
+        )
+    }
+
+    // Inline search field on a paper panel: the tab roots share the root
+    // NavigationStack, so .searchable here could fight other tabs' search
+    // registration.
     private var searchField: some View {
         HStack(spacing: 8) {
             Image(systemName: "magnifyingglass")
-                .foregroundStyle(PopiStyle.secondaryInk)
+                .font(.subheadline)
+                .foregroundStyle(PopiStyle.jade)
                 .accessibilityHidden(true)
             TextField("Search notes", text: $searchText)
+                .textFieldStyle(.plain)
                 .foregroundStyle(PopiStyle.ink)
+                .accessibilityLabel("Search notes")
             if !searchText.isEmpty {
                 Button {
                     searchText = ""
                 } label: {
                     Image(systemName: "xmark.circle.fill")
                         .foregroundStyle(PopiStyle.secondaryInk)
+                        .frame(minWidth: 30, minHeight: 30)
+                        .contentShape(Rectangle())
                 }
                 .buttonStyle(.borderless)
                 .accessibilityLabel("Clear search")
             }
         }
+        .hootzPanel()
     }
 
     /// Title, body preview, then the modified date: the words lead, the
-    /// metadata follows.
+    /// metadata follows. One note is one paper card.
     private func noteRow(_ note: NoteRecord) -> some View {
         VStack(alignment: .leading, spacing: 6) {
             Text(note.title)
@@ -138,7 +173,8 @@ struct BetaNotesView: View {
                 }
             }
         }
-        .padding(.vertical, 4)
+        .frame(maxWidth: .infinity, alignment: .leading)
+        .hootzPanel()
     }
 
     private func startNewNote() {
@@ -178,7 +214,7 @@ struct BetaNoteDetail: View {
                 Section {
                     VStack(alignment: .leading, spacing: 8) {
                         Text(note.title)
-                            .font(.title.weight(.semibold))
+                            .font(.system(.title2, design: .serif).weight(.semibold))
                             .foregroundStyle(PopiStyle.ink)
                             .textSelection(.enabled)
                         Text(note.modifiedAt, format: .dateTime.year().month().day().hour().minute())
@@ -193,12 +229,15 @@ struct BetaNoteDetail: View {
                             .foregroundStyle(PopiStyle.secondaryInk)
                             .listRowSeparator(.hidden)
                     } else {
+                        // The document body reads on a paper panel.
                         Text(note.body)
                             .font(.body)
                             .foregroundStyle(PopiStyle.ink)
                             .lineSpacing(2)
                             .textSelection(.enabled)
-                            .padding(.vertical, 4)
+                            .frame(maxWidth: .infinity, alignment: .leading)
+                            .hootzPanel()
+                            .listRowBackground(PopiStyle.canvas)
                             .listRowSeparator(.hidden)
                     }
                 }

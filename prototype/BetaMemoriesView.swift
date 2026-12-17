@@ -25,6 +25,11 @@ import SwiftUI
 // category, state, text, quoted evidence, and provenance as one readable
 // element, and each action is also in the row's context menu so swipe gestures
 // are not the only route (VoiceOver, Switch Control).
+//
+// Build 40 restyles the review surface for the indigo field notebook with no
+// behavioral change: the shared page heading, paper-card fact rows, and the
+// shared success/warning palette for review states. Confirm, reject, reopen,
+// edit, delete, provenance links and staleness flags are untouched.
 
 /// Destinations the Memories stack pushes. The meeting detail is the existing
 /// `BetaMeetingView`, opened at the exact cited line.
@@ -61,14 +66,25 @@ struct BetaMemoriesView: View {
     }
 
     var body: some View {
+        let hasAnyFacts = !(confirmed.isEmpty && suggested.isEmpty && rejected.isEmpty)
         List {
+            if hasAnyFacts {
+                Section {
+                    pageHeader
+                        .listRowBackground(PopiStyle.canvas)
+                        .listRowSeparator(.hidden)
+                }
+            }
+
             if !confirmed.isEmpty {
                 Section {
                     ForEach(confirmed) { fact in
                         factRow(fact)
+                            .listRowBackground(PopiStyle.canvas)
+                            .listRowSeparator(.hidden)
                     }
                 } header: {
-                    Text("Remembered")
+                    sectionTitle("Remembered")
                 }
             }
 
@@ -76,9 +92,11 @@ struct BetaMemoriesView: View {
                 Section {
                     ForEach(suggested) { fact in
                         factRow(fact)
+                            .listRowBackground(PopiStyle.canvas)
+                            .listRowSeparator(.hidden)
                     }
                 } header: {
-                    Text("To review")
+                    sectionTitle("To review")
                 }
             }
 
@@ -87,6 +105,8 @@ struct BetaMemoriesView: View {
                     if showingRejected {
                         ForEach(rejected) { fact in
                             factRow(fact)
+                                .listRowBackground(PopiStyle.canvas)
+                                .listRowSeparator(.hidden)
                         }
                     }
                     Toggle("Show \(rejected.count) rejected", isOn: $showingRejected)
@@ -140,6 +160,24 @@ struct BetaMemoriesView: View {
         }
     }
 
+    /// Shared page heading; the navigation bar keeps the short "Memories"
+    /// title inline above it.
+    private var pageHeader: some View {
+        HootzPageHeader(
+            kicker: "Library tools",
+            title: "Memories",
+            subtitle: "Durable facts, each kept with the line it came from.",
+            symbol: "sparkles"
+        )
+    }
+
+    private func sectionTitle(_ title: String) -> some View {
+        Text(title)
+            .font(.footnote.weight(.semibold))
+            .foregroundStyle(PopiStyle.secondaryInk)
+            .textCase(nil)
+    }
+
     // MARK: Row
 
     /// One fact: category and review state lead, the claim follows, the exact
@@ -154,8 +192,8 @@ struct BetaMemoriesView: View {
                     .foregroundStyle(fact.category == .manual ? PopiStyle.jade : PopiStyle.secondaryInk)
                 Spacer(minLength: 8)
                 Label(stateTitle(fact.state), systemImage: stateSymbol(fact.state))
-                    .font(.caption2)
-                    .foregroundStyle(fact.state == .confirmed ? PopiStyle.jade : PopiStyle.secondaryInk)
+                    .font(.caption2.weight(.medium))
+                    .foregroundStyle(stateTint(fact.state))
             }
 
             Text(fact.text)
@@ -182,12 +220,13 @@ struct BetaMemoriesView: View {
             if isStale(fact), fact.evidence != nil {
                 Label("The cited line was corrected — verify this memory.", systemImage: "exclamationmark.triangle")
                     .font(.caption2)
-                    .foregroundStyle(.orange)
+                    .foregroundStyle(PopiStyle.warning)
             }
 
             actionButtons(fact)
         }
-        .padding(.vertical, 4)
+        .frame(maxWidth: .infinity, alignment: .leading)
+        .hootzPanel()
         .swipeActions(edge: .trailing, allowsFullSwipe: false) {
             Button(role: .destructive) {
                 mutate { try probe.deleteFact(fact.id) }
@@ -209,21 +248,21 @@ struct BetaMemoriesView: View {
             } label: {
                 Label("Edit", systemImage: "pencil")
             }
-            .tint(.blue)
+            .tint(PopiStyle.jade)
             if fact.state == .rejected {
                 Button {
                     mutate { try probe.reopenFact(fact.id) }
                 } label: {
                     Label("Reopen", systemImage: "arrow.uturn.backward")
                 }
-                .tint(.orange)
+                .tint(PopiStyle.warning)
             } else {
                 Button {
                     mutate { try probe.rejectFact(fact.id) }
                 } label: {
                     Label("Reject", systemImage: "xmark.circle")
                 }
-                .tint(.orange)
+                .tint(PopiStyle.warning)
             }
         }
         .contextMenu {
@@ -351,6 +390,16 @@ struct BetaMemoriesView: View {
         case .suggested: return "Suggested"
         case .confirmed: return "Confirmed"
         case .rejected: return "Rejected"
+        }
+    }
+
+    /// Review states read as status, not accent: confirmed is a success,
+    /// suggested needs attention, rejected stays quiet.
+    private func stateTint(_ state: MemoryFactReviewState) -> Color {
+        switch state {
+        case .confirmed: return PopiStyle.success
+        case .suggested: return PopiStyle.warning
+        case .rejected: return PopiStyle.secondaryInk
         }
     }
 

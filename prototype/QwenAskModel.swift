@@ -890,6 +890,20 @@ actor QwenAskModel: QwenAskResidentModel {
         return response.content
     }
 
+    /// Plain-text batch analysis under the same resident-model lease as guided requests.
+    func respondForAnalysis(to prompt: String, maximumResponseTokens: Int) async throws -> String {
+        guard let model else { throw QwenAskError.modelNotLoaded }
+        try Task.checkCancellation()
+        let session = LanguageModelSession(model: model)
+        let response = try await session.respond(
+            to: prompt + "\n/no_think",
+            options: QwenAskGeneration.options(maxAnswerTokens: maximumResponseTokens),
+            contextOptions: ContextOptions()
+        )
+        try Task.checkCancellation()
+        return QwenAskAnswer.withoutReasoning(response.content)
+    }
+
     /// Build 37: one tiny synthetic generation with the weights the arbiter
     /// has just preloaded. Throws if they are not resident, so a failure here
     /// can never be mistaken for a load failure.

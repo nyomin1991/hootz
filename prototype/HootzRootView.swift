@@ -2,8 +2,8 @@
 //  HootzRootView.swift
 //  Hootz
 //
-//  Ask opens first. My Day and Library have their own navigation stacks, and
-//  the rest of the library tools live in More.
+//  Today opens first. Archive, Assistant, and Settings keep their own
+//  navigation stacks and share the same recorder and library controller.
 //
 //  Ownership and integration contract (frozen):
 //  * This view owns the shared `SpeechProbe` controller, which the controller
@@ -74,6 +74,8 @@ struct HootzRootView: View {
     #endif
 
     @State private var tab: HootzTab
+    @State private var todayPath: [LibraryRoute] = []
+    @State private var showingTodayQueue = false
     /// Explicit navigation path for the Library stack; launch arguments can
     /// push the meeting detail here.
     @State private var libraryPath: [LibraryRoute] = []
@@ -125,7 +127,13 @@ struct HootzRootView: View {
 
     private var tabs: some View {
         TabView(selection: $tab) {
-            Tab("Ask", systemImage: "magnifyingglass", value: HootzTab.search) {
+            Tab("Today", systemImage: "sun.max", value: HootzTab.today) {
+                todayTab
+            }
+            Tab("Archive", systemImage: "books.vertical", value: HootzTab.library) {
+                libraryTab
+            }
+            Tab("Assistant", systemImage: "sparkles", value: HootzTab.search) {
                 NavigationStack {
                     #if HOOTZ_PRIVACY
                     BetaSearchView(probe: probe, pendingQuestion: $pendingAskQuestion)
@@ -140,18 +148,7 @@ struct HootzRootView: View {
                     #endif
                 }
             }
-            Tab("My Day", systemImage: "calendar", value: HootzTab.today) {
-                NavigationStack {
-                    HootzDailyRecapView(probe: probe)
-                        .navigationDestination(for: LibraryRoute.self) { route in
-                            meetingDestination(route)
-                        }
-                }
-            }
-            Tab("Library", systemImage: "books.vertical", value: HootzTab.library) {
-                libraryTab
-            }
-            Tab("More", systemImage: "ellipsis", value: HootzTab.more) {
+            Tab("Settings", systemImage: "gearshape", value: HootzTab.more) {
                 moreTab
             }
         }
@@ -312,29 +309,137 @@ struct HootzRootView: View {
     #endif
 
     private var recorderShortcut: some View {
-        let title: LocalizedStringKey = probe.recording ? "Open active recording" : "Open recorder"
+        let live = probe.isCapturingAudio
+        let title: LocalizedStringKey = live ? "Open active recording" : "Open recorder"
+        let icon = live ? "record.circle.fill" : (probe.paused ? "pause.circle" : "mic")
         return Button {
-            libraryPath = []
-            tab = .library
+            openRecorder()
         } label: {
-            Label(title, systemImage: probe.recording ? "record.circle.fill" : "record.circle")
-            .foregroundStyle(probe.recording ? Color.red : Color.accentColor)
+            Label(title, systemImage: icon)
+                .foregroundStyle(live ? PopiStyle.recording : PopiStyle.accent)
         }
     }
 
-    // MARK: Library tab
+    private func openRecorder() {
+        todayPath = []
+        tab = .today
+    }
 
-    /// The recorder is pinned to the library root. Capture and processing
-    /// remain separate states.
+    // MARK: Today
+
+    private var todayTab: some View {
+        NavigationStack(path: $todayPath) {
+            ScrollView {
+                VStack(alignment: .leading, spacing: 24) {
+                    VStack(alignment: .leading, spacing: 6) {
+                        HootzPageHeader(kicker: "Hootz", title: "Today", symbol: "sun.max")
+                        Text(Date.now, format: .dateTime.weekday(.wide).month(.wide).day())
+                            .font(.subheadline)
+                            .foregroundStyle(PopiStyle.secondaryInk)
+                    }
+
+                    HootzRecordDock(probe: probe)
+                    todayQueue
+                    if let readiness = probe.speechReadiness, !readiness.isSelectedReady {
+                        Button {
+                            morePath = []
+                            tab = .more
+                        } label: {
+                            readinessRow(readiness)
+                                .frame(minHeight: 44)
+                                .hootzPanel()
+                        }
+                        .buttonStyle(.plain)
+                        .accessibilityHint("Opens Settings")
+                    }
+
+                    NavigationLink(value: LibraryRoute.recap) {
+                        HStack(alignment: .top, spacing: 12) {
+                            Image(systemName: "calendar")
+                                .foregroundStyle(PopiStyle.accent)
+                                .accessibilityHidden(true)
+                            VStack(alignment: .leading, spacing: 4) {
+                                Text("Daily review")
+                                    .font(.headline)
+                                    .foregroundStyle(PopiStyle.ink)
+                                Text("Browse conversations, recaps, and tasks by date.")
+                                    .font(.subheadline)
+                                    .foregroundStyle(PopiStyle.secondaryInk)
+                            }
+                            Spacer(minLength: 8)
+                            Image(systemName: "chevron.right")
+                                .font(.caption.weight(.semibold))
+                                .foregroundStyle(PopiStyle.secondaryInk)
+                                .accessibilityHidden(true)
+                        }
+                        .hootzPanel()
+                    }
+                    .buttonStyle(.plain)
+
+                    todayConversations
+                }
+                .padding(20)
+            }
+            .background(PopiStyle.canvas)
+            .navigationBarTitleDisplayMode(.inline)
+            .navigationDestination(for: LibraryRoute.self) { meetingDestination($0) }
+            .sheet(isPresented: $showingTodayQueue) {
+                NavigationStack { HootzTranscriptionQueueView(probe: probe) }
+            }
+        }
+    }
+
+    @ViewBuilder
+    private var todayQueue: some View {
+        if HootzQueueStatus.hasActivity(probe) {
+            TimelineView(.periodic(from: .now, by: 30)) { context in
+                if let summary = HootzQueueStatus.summary(probe: probe, scenePhase: scenePhase, now: context.date) {
+                    HootzQueueStatusRow(summary: summary) { showingTodayQueue = true }
+                        .hootzPanel()
+                }
+            }
+        }
+    }
+
+    private var todayConversations: some View {
+        let recent = Array(probe.meetings.prefix(5))
+        return VStack(alignment: .leading, spacing: 10) {
+            Text("Recent conversations")
+                .font(.system(.title2, design: .serif, weight: .semibold))
+                .foregroundStyle(PopiStyle.ink)
+                .accessibilityAddTraits(.isHeader)
+            if recent.isEmpty {
+                Text("Your recordings and imported conversations will appear here.")
+                    .font(.subheadline)
+                    .foregroundStyle(PopiStyle.secondaryInk)
+                    .hootzPanel()
+            }
+            ForEach(recent) { meeting in
+                NavigationLink(value: LibraryRoute.meeting(id: meeting.id)) {
+                    HootzMeetingRow(meeting: meeting)
+                        .hootzPanel()
+                }
+                .buttonStyle(.plain)
+            }
+            Button {
+                tab = .library
+            } label: {
+                Label("Open Archive", systemImage: "books.vertical")
+                    .frame(minHeight: 44)
+            }
+        }
+    }
+
+    // MARK: Archive
+
     private var libraryTab: some View {
         NavigationStack(path: $libraryPath) {
             libraryList
-                .navigationTitle("Library")
                 .navigationBarTitleDisplayMode(.inline)
-                .safeAreaInset(edge: .bottom, spacing: 0) {
-                    HootzRecordDock(probe: probe)
+                .toolbar {
+                    ToolbarItem(placement: .topBarLeading) { recorderShortcut }
+                    libraryToolbar
                 }
-                .toolbar { libraryToolbar }
                 .sheet(isPresented: $showingQueueDetails) {
                     NavigationStack {
                         HootzTranscriptionQueueView(probe: probe)
@@ -387,16 +492,74 @@ struct HootzRootView: View {
         }
     }
 
+    @ViewBuilder
     private func meetingDestination(_ route: LibraryRoute) -> some View {
         switch route {
         case .meeting(let id, let focusSegmentID):
             BetaMeetingView(meetingID: id, focusSegmentID: focusSegmentID, probe: probe)
+        case .recap:
+            HootzDailyRecapView(probe: probe)
+                .toolbar {
+                    ToolbarItem(placement: .primaryAction) { recorderShortcut }
+                }
+        case .search:
+            BetaSearchView(probe: probe, startsInSearch: true)
+        case .tool(let route):
+            toolDestination(route) { libraryPath.append(.tool($0)) }
         }
     }
 
     private var libraryList: some View {
         List {
             Section {
+                VStack(alignment: .leading, spacing: 14) {
+                    HootzPageHeader(
+                        kicker: "Your library",
+                        title: "Archive",
+                        subtitle: "Find conversations and the details worth keeping.",
+                        symbol: "books.vertical"
+                    )
+                    NavigationLink(value: LibraryRoute.search) {
+                        Label("Search meetings and notes", systemImage: "magnifyingglass")
+                            .font(.subheadline.weight(.semibold))
+                            .foregroundStyle(PopiStyle.accent)
+                            .frame(minHeight: 44)
+                    }
+                    .buttonStyle(.plain)
+                    Menu {
+                        Button {
+                            libraryPath.append(.recap)
+                        } label: {
+                            Label("Daily review", systemImage: "calendar")
+                        }
+                        Button {
+                            libraryPath.append(.tool(.notes))
+                        } label: {
+                            Label("Notes", systemImage: "note.text")
+                        }
+                        Button {
+                            libraryPath.append(.tool(.memories))
+                        } label: {
+                            Label("Memories", systemImage: "sparkles")
+                        }
+                        #if HOOTZ_KNOWLEDGE_MAP
+                        Button {
+                            libraryPath.append(.tool(.map))
+                        } label: {
+                            Label("Map", systemImage: "point.3.connected.trianglepath.dotted")
+                        }
+                        #endif
+                    } label: {
+                        Label("Browse library", systemImage: "square.grid.2x2")
+                            .font(.subheadline.weight(.semibold))
+                            .foregroundStyle(PopiStyle.accent)
+                            .frame(minHeight: 44)
+                    }
+                }
+                .listRowInsets(EdgeInsets(top: 14, leading: 20, bottom: 12, trailing: 20))
+                .listRowBackground(Color.clear)
+                .listRowSeparator(.hidden)
+
                 if HootzQueueStatus.hasActivity(probe) {
                     TimelineView(.periodic(from: .now, by: 30)) { context in
                         if let summary = HootzQueueStatus.summary(
@@ -459,6 +622,7 @@ struct HootzRootView: View {
                     ForEach(filteredMeetings) { meeting in
                         NavigationLink(value: LibraryRoute.meeting(id: meeting.id)) {
                             HootzMeetingRow(meeting: meeting)
+                                .hootzPanel()
                         }
                         .contextMenu {
                             meetingMenu(for: meeting)
@@ -480,6 +644,7 @@ struct HootzRootView: View {
                             EdgeInsets(top: 10, leading: 20, bottom: 10, trailing: 20)
                         )
                         .listRowBackground(PopiStyle.canvas)
+                        .listRowSeparator(.hidden)
                     }
                 }
             } header: {
@@ -582,7 +747,7 @@ struct HootzRootView: View {
                 .padding(.horizontal, 12)
                 .padding(.vertical, 8)
                 .frame(minHeight: 44)
-                .background(PopiStyle.rule.opacity(0.3), in: Capsule())
+                .background(PopiStyle.accentWash, in: Capsule())
                 .contentShape(Capsule())
             }
             .accessibilityLabel("Filter")
@@ -818,70 +983,64 @@ struct HootzRootView: View {
         }
     }
 
-    // MARK: More
+    // MARK: Settings
 
     private var moreTab: some View {
         NavigationStack(path: $morePath) {
-            List {
-                NavigationLink(value: MoreRoute.notes) {
-                    Label("Notes", systemImage: "note.text")
+            settingsPage
+                .toolbar {
+                    ToolbarItem(placement: .topBarLeading) { recorderShortcut }
                 }
-                NavigationLink(value: MoreRoute.memories) {
-                    Label("Memories", systemImage: "sparkles")
+                .navigationDestination(for: MoreRoute.self) { route in
+                    toolDestination(route) { morePath.append($0) }
                 }
-                #if HOOTZ_KNOWLEDGE_MAP
-                NavigationLink(value: MoreRoute.map) {
-                    Label("Map", systemImage: "point.3.connected.trianglepath.dotted")
-                }
-                #endif
-                NavigationLink(value: MoreRoute.settings) {
-                    Label("Settings", systemImage: "gearshape")
-                }
-            }
-            .navigationTitle("More")
-            .navigationDestination(for: MoreRoute.self) { route in
-                switch route {
-                case .notes:
-                    BetaNotesView(probe: probe)
-                case .memories:
-                    BetaMemoriesView(probe: probe)
-                case .settings:
-                    #if HOOTZ_PRIVACY
-                    HootzSettingsView(
-                        probe: probe,
-                        simulatorReport: simulatorReport,
-                        privacyGate: privacyGate,
-                        appLockEnabled: appLockEnabled,
-                        authenticating: authenticating,
-                        authNotice: authNotice,
-                        onSetAppLock: { authenticateForAppLock(setting: $0) },
-                        siriAskEnabled: $siriAskEnabled
-                    )
-                    #else
-                    HootzSettingsView(probe: probe, simulatorReport: simulatorReport)
-                    #endif
-                #if HOOTZ_KNOWLEDGE_MAP
-                case .map:
-                    knowledgeMap
-                case .mapMeeting(let id):
-                    BetaMeetingView(meetingID: id, focusSegmentID: nil, probe: probe)
-                case .mapNote(let id):
-                    BetaNoteDetail(noteID: id, probe: probe)
-                #endif
-                }
-            }
         }
     }
 
+    @ViewBuilder
+    private func toolDestination(_ route: MoreRoute, push: @escaping (MoreRoute) -> Void) -> some View {
+        switch route {
+        case .notes:
+            BetaNotesView(probe: probe)
+        case .memories:
+            BetaMemoriesView(probe: probe)
+        #if HOOTZ_KNOWLEDGE_MAP
+        case .map:
+            knowledgeMap(push: push)
+        case .mapMeeting(let id):
+            BetaMeetingView(meetingID: id, focusSegmentID: nil, probe: probe)
+        case .mapNote(let id):
+            BetaNoteDetail(noteID: id, probe: probe)
+        #endif
+        }
+    }
+
+    private var settingsPage: some View {
+        #if HOOTZ_PRIVACY
+        HootzSettingsView(
+            probe: probe,
+            simulatorReport: simulatorReport,
+            privacyGate: privacyGate,
+            appLockEnabled: appLockEnabled,
+            authenticating: authenticating,
+            authNotice: authNotice,
+            onSetAppLock: { authenticateForAppLock(setting: $0) },
+            siriAskEnabled: $siriAskEnabled
+        )
+        #else
+        HootzSettingsView(probe: probe, simulatorReport: simulatorReport)
+        #endif
+    }
+
     #if HOOTZ_KNOWLEDGE_MAP
-    private var knowledgeMap: some View {
+    private func knowledgeMap(push: @escaping (MoreRoute) -> Void) -> some View {
         KnowledgeMapView(
             meetings: probe.meetings,
             notes: probe.notes,
             libraryRevision: probe.searchLibraryRevision,
             dismissedSuggestionKeys: probe.dismissedSuggestedRelationshipKeys,
-            onOpenMeeting: { morePath.append(.mapMeeting($0)) },
-            onOpenNote: { morePath.append(.mapNote($0)) },
+            onOpenMeeting: { push(.mapMeeting($0)) },
+            onOpenNote: { push(.mapNote($0)) },
             onConfirmSuggestion: { updateSuggestedRelationship($0, confirm: true) },
             onDismissSuggestion: { updateSuggestedRelationship($0, confirm: false) }
         )
@@ -929,12 +1088,12 @@ struct HootzRootView: View {
         if arguments.contains("--hootz-detail") { return (.library, nil) }
         if let index = arguments.firstIndex(of: "--hootz-tab"), index + 1 < arguments.count {
             switch arguments[index + 1] {
-            case "search", "ask": return (.search, nil)
+            case "search", "ask", "assistant": return (.search, nil)
             case "today": return (.today, nil)
-            case "library": return (.library, nil)
+            case "library", "archive": return (.library, nil)
             case "notes": return (.more, .notes)
             case "memories": return (.more, .memories)
-            case "settings": return (.more, .settings)
+            case "settings", "more": return (.more, nil)
             #if HOOTZ_KNOWLEDGE_MAP
             case "map": return (.more, .map)
             #endif
@@ -942,7 +1101,7 @@ struct HootzRootView: View {
             }
         }
         #endif
-        return (.search, nil)
+        return (.today, nil)
     }
 
     private func handleSimulatorLaunchArguments() {
@@ -1040,7 +1199,7 @@ struct HootzRootView: View {
     // MARK: Siri routing
 
     /// Fulfil a pending Siri route. Open-type intents simply reveal the
-    /// Library record dock. The start intent deliberately runs the exact
+    /// Today recorder. The start intent deliberately runs the exact
     /// guarded flow of the dock's Record key — `probe.start()` checks
     /// storage, busy/recording/pending state and requests microphone
     /// permission — so a voice request can never bypass the visible flow or
@@ -1053,13 +1212,11 @@ struct HootzRootView: View {
         #endif
         switch route {
         case .recorder:
-            tab = .library
-            libraryPath = []
+            openRecorder()
             HootzSiriRouter.shared.consume(.recorder)
         case .startRecording:
             guard scenePhase == .active else { return }
-            tab = .library
-            libraryPath = []
+            openRecorder()
             HootzSiriRouter.shared.consume(.startRecording)
             Task { await probe.start() }
         #if HOOTZ_PRIVACY
@@ -1122,7 +1279,6 @@ private enum HootzTab: Hashable {
 private enum MoreRoute: Hashable {
     case notes
     case memories
-    case settings
     #if HOOTZ_KNOWLEDGE_MAP
     case map
     case mapMeeting(UUID)
@@ -1133,6 +1289,9 @@ private enum MoreRoute: Hashable {
 /// Meeting destinations shared by the Library and My Day stacks.
 private enum LibraryRoute: Hashable {
     case meeting(id: UUID, focusSegmentID: String? = nil)
+    case recap
+    case search
+    case tool(MoreRoute)
 }
 
 /// One import-preview presentation: the URLs selected in the file
@@ -1327,14 +1486,11 @@ private struct HootzMeetingRow: View {
         return nil
     }
 
-    /// "Today, 11:40" / "Yesterday, 09:15", else a short date and time. Built
-    /// from the stored occurrence date; no duration is implied.
-    private var dateText: String {
-        let time = meeting.createdAt.formatted(date: .omitted, time: .shortened)
-        let calendar = Calendar.current
-        if calendar.isDateInToday(meeting.createdAt) { return "Today, \(time)" }
-        if calendar.isDateInYesterday(meeting.createdAt) { return "Yesterday, \(time)" }
-        return meeting.createdAt.formatted(date: .abbreviated, time: .shortened)
+    private var metadata: String {
+        var fields = [meeting.createdAt.formatted(date: .abbreviated, time: .shortened)]
+        if !languageNames.isEmpty { fields.append(languageNames.joined(separator: " / ")) }
+        if let folder = meeting.displayFolderName { fields.append(folder) }
+        return fields.joined(separator: " · ")
     }
 
     var body: some View {
@@ -1361,22 +1517,9 @@ private struct HootzMeetingRow: View {
                     .fixedSize(horizontal: false, vertical: true)
             }
 
-            HStack(spacing: 6) {
-                Text(dateText)
-                    .font(.caption)
-                    .foregroundStyle(PopiStyle.secondaryInk)
-                if !languageNames.isEmpty {
-                    Text("· \(languageNames.joined(separator: " / "))")
-                        .font(.caption)
-                        .foregroundStyle(PopiStyle.secondaryInk)
-                }
-                if let folder = meeting.displayFolderName {
-                    Text("· \(folder)")
-                        .font(.caption)
-                        .foregroundStyle(PopiStyle.secondaryInk)
-                        .lineLimit(1)
-                }
-            }
+            Text(metadata)
+                .font(.caption.monospacedDigit())
+                .foregroundStyle(PopiStyle.secondaryInk)
         }
         .padding(.vertical, 4)
         .accessibilityElement(children: .combine)
@@ -1565,6 +1708,9 @@ private struct HootzDailyRecapView: View {
         let request = dayRequest
         let meetings = dayMeetings
         List {
+            HootzPageHeader(kicker: "Today", title: "Daily review", symbol: "calendar")
+                .listRowBackground(Color.clear)
+
             Section {
                 DatePicker(
                     "Day",
@@ -1603,7 +1749,10 @@ private struct HootzDailyRecapView: View {
                 overviewSection(meetings: meetings, preparation: prepareDay(meetings))
             }
         }
-        .navigationTitle("My Day")
+        .scrollContentBackground(.hidden)
+        .background(PopiStyle.canvas)
+        .navigationTitle("Daily review")
+        .navigationBarTitleDisplayMode(.inline)
         .task(id: request) {
             await loadMeetings(for: request)
         }
@@ -2289,10 +2438,8 @@ private struct HootzQueueStatusRow: View {
 
 // MARK: - Record control (Library root safe-area inset)
 
-/// The record key and the capture phase, pinned to the Library root's bottom
-/// safe area above the system tab bar. Every phase and action of the previous
-/// recorder card is preserved here; only the idle "Ready." paragraph and the
-/// gradient canvas are gone. Nothing in this view starts capture on its own.
+/// The Today recorder renders the controller's actual capture phase. Nothing
+/// in this view starts capture without an explicit user action.
 private struct HootzRecordDock: View {
     let probe: SpeechProbe
 
@@ -2304,7 +2451,11 @@ private struct HootzRecordDock: View {
     }
 
     var body: some View {
-        VStack(alignment: .leading, spacing: 8) {
+        VStack(alignment: .leading, spacing: 12) {
+            Label("iPhone microphone", systemImage: "mic")
+                .font(.caption.weight(.semibold))
+                .foregroundStyle(PopiStyle.accent)
+                .accessibilityAddTraits(.isHeader)
             panel
                 .transition(.identity)
             if probe.storageEarlyWarningActive, let warning = probe.storageEarlyWarningText {
@@ -2319,17 +2470,8 @@ private struct HootzRecordDock: View {
                     .fixedSize(horizontal: false, vertical: true)
             }
         }
-        .padding(.horizontal, 20)
-        .padding(.top, 10)
-        .padding(.bottom, 6)
         .frame(maxWidth: .infinity, alignment: .leading)
-        .background(PopiStyle.canvas)
-        .overlay(alignment: .top) {
-            Rectangle()
-                .fill(PopiStyle.rule)
-                .frame(height: 1)
-                .accessibilityHidden(true)
-        }
+        .hootzPanel()
         .animation(reduceMotion ? nil : .easeInOut(duration: 0.22), value: phase)
     }
 
@@ -2439,19 +2581,10 @@ private struct HootzRecordDock: View {
 
     // MARK: Idle
 
-    @ViewBuilder
     private var idlePanel: some View {
-        if typeSize.isAccessibilitySize {
-            VStack(alignment: .leading, spacing: 6) {
-                recordButton
-                consentCue
-            }
-        } else {
-            HStack(spacing: 12) {
-                recordButton
-                Spacer(minLength: 8)
-                consentCue
-            }
+        VStack(alignment: .leading, spacing: 10) {
+            recordButton
+            consentCue
         }
     }
 
@@ -2462,16 +2595,9 @@ private struct HootzRecordDock: View {
         Button {
             Task { await probe.start() }
         } label: {
-            HStack(spacing: 10) {
-                HootzRecordKey(size: 30)
-                Text("Record")
-                    .font(.headline)
-                    .foregroundStyle(PopiStyle.ink)
-            }
-            .frame(minHeight: 44)
-            .contentShape(Rectangle())
+            Label("Record", systemImage: "waveform")
         }
-        .buttonStyle(.plain)
+        .buttonStyle(HootzDockButtonStyle(emphasis: .primary))
         .disabled(probe.busy)
         .opacity(probe.busy ? 0.55 : 1)
         .accessibilityLabel("Record")
@@ -2551,7 +2677,7 @@ private struct HootzRecordDock: View {
                 .accessibilityHidden(true)
         } else {
             Circle()
-                .fill(HootzStateTone.danger)
+                .fill(PopiStyle.recording)
                 .frame(width: 9, height: 9)
                 .accessibilityHidden(true)
         }
@@ -2633,46 +2759,6 @@ private struct HootzRecordDock: View {
     }
 }
 
-/// The record key: a shallow recess with a thin inset rim and a vermilion
-/// centre, drawn with static tonal edges so it still reads in one colour.
-private struct HootzRecordKey: View {
-    var size: CGFloat = 30
-
-    var body: some View {
-        ZStack {
-            Circle()
-                .fill(PopiStyle.rule.opacity(0.45))
-            Circle()
-                .fill(PopiStyle.canvas)
-                .padding(2)
-            Circle()
-                .fill(
-                    LinearGradient(
-                        colors: [PopiStyle.persimmon, PopiStyle.persimmon.opacity(0.86)],
-                        startPoint: .top,
-                        endPoint: .bottom
-                    )
-                )
-                .padding(5)
-            Circle()
-                .fill(
-                    LinearGradient(
-                        colors: [Color.white.opacity(0.38), Color.white.opacity(0)],
-                        startPoint: .top,
-                        endPoint: .center
-                    )
-                )
-                .padding(5)
-        }
-        .overlay {
-            Circle()
-                .strokeBorder(PopiStyle.rule.opacity(0.9), lineWidth: 1)
-        }
-        .frame(width: size, height: size)
-        .accessibilityHidden(true)
-    }
-}
-
 // MARK: - Dock buttons
 
 private enum HootzDockButtonEmphasis {
@@ -2704,7 +2790,9 @@ private struct HootzDockButtonStyle: ButtonStyle {
 
     private var foreground: Color {
         switch emphasis {
-        case .primary, .secondary:
+        case .primary:
+            return PopiStyle.onAccent
+        case .secondary:
             return PopiStyle.ink
         case .stop:
             return HootzStateTone.onDanger
@@ -2718,7 +2806,7 @@ private struct HootzDockButtonStyle: ButtonStyle {
         case .primary:
             return PopiStyle.jade
         case .secondary:
-            return PopiStyle.rule.opacity(0.3)
+            return PopiStyle.accentWash
         case .stop:
             return HootzStateTone.danger
         case .outlineDestructive:
@@ -3369,18 +3457,40 @@ private struct HootzSettingsView: View {
 
     private let build = Bundle.main.object(forInfoDictionaryKey: "CFBundleVersion")
         as? String ?? "unknown"
+    private let version = Bundle.main.object(forInfoDictionaryKey: "CFBundleShortVersionString")
+        as? String ?? "unknown"
 
     var body: some View {
         Form {
+            HootzPageHeader(
+                kicker: "Preferences",
+                title: "Settings",
+                subtitle: "Manage recording, processing, and the data on this iPhone.",
+                symbol: "gearshape"
+            )
+            .listRowBackground(Color.clear)
+
             privacySection
+            recordingSection
+            speechEngineSection
             answersSection
             recapSection
-            speechEngineSection
-            recordingSection
             vocabularySection
             storageSection
             siriSection
+
+            Section("Library tools") {
+                NavigationLink(value: MoreRoute.notes) { Label("Notes", systemImage: "note.text") }
+                NavigationLink(value: MoreRoute.memories) { Label("Memories", systemImage: "sparkles") }
+                #if HOOTZ_KNOWLEDGE_MAP
+                NavigationLink(value: MoreRoute.map) {
+                    Label("Map", systemImage: "point.3.connected.trianglepath.dotted")
+                }
+                #endif
+            }
+
             Section {
+                LabeledContent("Version", value: "\(version) (\(build))")
                 NavigationLink("Beta tools") {
                     Form {
                         diagnosticsSection
@@ -3390,8 +3500,10 @@ private struct HootzSettingsView: View {
                     }
                     .navigationTitle("Beta tools")
                 }
-            }
+            } header: { Text("About Hootz") }
         }
+        .scrollContentBackground(.hidden)
+        .background(PopiStyle.canvas)
         .task { engineSettings.refreshPolyglotModelState() }
         .task { engineSettings.refreshParakeetUltraModelState() }
         .task { engineSettings.refreshQwenModelState() }
@@ -3421,7 +3533,7 @@ private struct HootzSettingsView: View {
             if case .downloading = newState { return }
             Task { await refreshReadiness() }
         }
-        .navigationTitle("Settings")
+        .navigationBarTitleDisplayMode(.inline)
     }
 
     /// Recompute the C7 accounting snapshot (off-main attribute scan) and

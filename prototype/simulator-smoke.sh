@@ -11,6 +11,7 @@ mkdir -p "$2"
 output="$(cd "$2" && pwd)"
 bundle=$(/usr/libexec/PlistBuddy -c 'Print CFBundleIdentifier' "$app/Info.plist")
 build=$(/usr/libexec/PlistBuddy -c 'Print CFBundleVersion' "$app/Info.plist")
+version=$(/usr/libexec/PlistBuddy -c 'Print CFBundleShortVersionString' "$app/Info.plist")
 device=$(xcrun simctl create "Hootz smoke test" \
     com.apple.CoreSimulator.SimDeviceType.iPhone-16-Pro-Max \
     com.apple.CoreSimulator.SimRuntime.iOS-27-0)
@@ -202,7 +203,7 @@ fi
 sleep 2
 xcrun simctl io "$device" screenshot "$output/hootz-simulator-library.png"
 xcrun simctl terminate "$device" "$bundle"
-xcrun simctl launch "$device" "$bundle"
+xcrun simctl launch "$device" "$bundle" -AppleLanguages '(en)' -AppleLocale en_US
 refresh_snapshot
 sleep 2
 xcrun simctl io "$device" screenshot "$output/hootz-simulator.png"
@@ -215,6 +216,21 @@ if [[ -n "$safety_copy_state" && "$(shasum -a 256 "$history")" != "$safety_copy_
     exit 1
 fi
 echo "Simulator installed and launched the app twice; synthetic meeting data persisted."
+
+if [[ "${version%%.*}" -ge 2 ]]; then
+    # Check the real launch screen and retain screenshots of the other roots.
+    source_dir="$(cd "$(dirname "$0")" && pwd)"
+    xcrun swiftc -parse-as-library "$source_dir/check-screen.swift" -o "$output/check-screen"
+    "$output/check-screen" "$output/hootz-simulator.png" Today Archive Assistant Settings
+    xcrun simctl terminate "$device" "$bundle"
+    xcrun simctl launch "$device" "$bundle" --hootz-tab settings
+    sleep 2
+    xcrun simctl io "$device" screenshot "$output/hootz-simulator-settings.png"
+    xcrun simctl terminate "$device" "$bundle"
+    xcrun simctl launch "$device" "$bundle" --hootz-tab ask
+    sleep 2
+    xcrun simctl io "$device" screenshot "$output/hootz-simulator-assistant.png"
+fi
 
 if [[ "$build" -ge 36 ]]; then
     xcrun simctl terminate "$device" "$bundle"

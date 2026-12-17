@@ -1,11 +1,50 @@
 {
   "sourceLanguage" : "en",
   "strings" : {
+    "Jump to Summary" : {
+      "localizations" : { "zh-Hans" : { "stringUnit" : { "state" : "translated", "value" : "跳转至摘要" } } }
+    },
+    "Jump to Transcript" : {
+      "localizations" : { "zh-Hans" : { "stringUnit" : { "state" : "translated", "value" : "跳转至转写稿" } } }
+    },
+    "Jump to transcript" : {
+      "localizations" : { "zh-Hans" : { "stringUnit" : { "state" : "translated", "value" : "跳转至转写稿" } } }
+    },
+    "Summarize also finds tasks, events, and memories from the transcript." : {
+      "localizations" : { "zh-Hans" : { "stringUnit" : { "state" : "translated", "value" : "生成摘要时，还会从转写稿中提取待办、日程和记忆。" } } }
+    },
+    "Suggest tasks" : {
+      "localizations" : { "zh-Hans" : { "stringUnit" : { "state" : "translated", "value" : "提取待办建议" } } }
+    },
+    "Regenerate task suggestions" : {
+      "localizations" : { "zh-Hans" : { "stringUnit" : { "state" : "translated", "value" : "重新提取待办建议" } } }
+    },
+    "%lld speakers" : {
+      "localizations" : { "zh-Hans" : { "stringUnit" : { "state" : "translated", "value" : "%lld 位说话人" } } }
+    },
+    "1 speaker" : {
+      "localizations" : { "zh-Hans" : { "stringUnit" : { "state" : "translated", "value" : "1 位说话人" } } }
+    },
+    "About Hootz" : {
+      "localizations" : { "zh-Hans" : { "stringUnit" : { "state" : "translated", "value" : "关于 Hootz" } } }
+    },
     "Actions" : {
       "localizations" : { "zh-Hans" : { "stringUnit" : { "state" : "translated", "value" : "待办" } } }
     },
     "App lock" : {
       "localizations" : { "zh-Hans" : { "stringUnit" : { "state" : "translated", "value" : "应用锁" } } }
+    },
+    "Archive" : {
+      "localizations" : { "zh-Hans" : { "stringUnit" : { "state" : "translated", "value" : "档案" } } }
+    },
+    "Ask about meetings, notes and tasks" : {
+      "localizations" : { "zh-Hans" : { "stringUnit" : { "state" : "translated", "value" : "询问有关会议、笔记和待办的问题" } } }
+    },
+    "Ask scope: %@. Change ask scope" : {
+      "localizations" : { "zh-Hans" : { "stringUnit" : { "state" : "translated", "value" : "询问范围：%@。更改询问范围" } } }
+    },
+    "Ask your memory" : {
+      "localizations" : { "zh-Hans" : { "stringUnit" : { "state" : "translated", "value" : "查询你的记录" } } }
     },
     "Ask" : {
       "localizations" : { "zh-Hans" : { "stringUnit" : { "state" : "translated", "value" : "提问" } } }
@@ -16,11 +55,29 @@
     "Ask with Siri" : {
       "localizations" : { "zh-Hans" : { "stringUnit" : { "state" : "translated", "value" : "用 Siri 提问" } } }
     },
+    "Assistant" : {
+      "localizations" : { "zh-Hans" : { "stringUnit" : { "state" : "translated", "value" : "助手" } } }
+    },
+    "Backup & Restore" : {
+      "localizations" : { "zh-Hans" : { "stringUnit" : { "state" : "translated", "value" : "备份与恢复" } } }
+    },
     "Backup and restore" : {
       "localizations" : { "zh-Hans" : { "stringUnit" : { "state" : "translated", "value" : "备份与恢复" } } }
     },
+    "Browse conversations, recaps, and tasks by date." : {
+      "localizations" : { "zh-Hans" : { "stringUnit" : { "state" : "translated", "value" : "按日期浏览对话、回顾和待办。" } } }
+    },
+    "Browse library" : {
+      "localizations" : { "zh-Hans" : { "stringUnit" : { "state" : "translated", "value" : "浏览资料库" } } }
+    },
     "Build recap" : {
       "localizations" : { "zh-Hans" : { "stringUnit" : { "state" : "translated", "value" : "生成回顾" } } }
+    },
+    "Capture decisions and follow-ups, then link them to meetings and other notes." : {
+      "localizations" : { "zh-Hans" : { "stringUnit" : { "state" : "translated", "value" : "记录决定和后续事项，并关联会议或其他笔记。" } } }
+    },
+    "Conversation" : {
+      "localizations" : { "zh-Hans" : { "stringUnit" : { "state" : "translated", "value" : "对话" } } }
     },
     "Conversations" : {
       "localizations" : { "zh-Hans" : { "stringUnit" : { "state" : "translated", "value" : "对话" } } }
@@ -28,11 +85,29 @@
     "Conversations are still processing" : {
       "localizations" : { "zh-Hans" : { "stringUnit" : { "state" : "translated", "value" : "对话仍在处理中" } } }
     },
+    "Daily review" : {
+      "localizations" : { "zh-Hans" : { "stringUnit" : { "state" : "translated", "value" : "每日回顾" } } }
+    },
+    "Data & Privacy" : {
+      "localizations" : { "zh-Hans" : { "stringUnit" : { "state" : "translated", "value" : "数据与隐私" } } }
+    },
     "Day" : {
       "localizations" : { "zh-Hans" : { "stringUnit" : { "state" : "translated", "value" : "日期" } } }
     },
     "Day summary" : {
       "localizations" : { "zh-Hans" : { "stringUnit" : { "state" : "translated", "value" : "每日摘要" } } }
+    },
+    "Durable facts, each kept with the line it came from." : {
+      "localizations" : { "zh-Hans" : { "stringUnit" : { "state" : "translated", "value" : "值得长期保留的事实，每条都附有原文出处。" } } }
+    },
+    "Events" : {
+      "localizations" : { "zh-Hans" : { "stringUnit" : { "state" : "translated", "value" : "日程" } } }
+    },
+    "Find conversations and the details worth keeping." : {
+      "localizations" : { "zh-Hans" : { "stringUnit" : { "state" : "translated", "value" : "查找值得保留的对话和细节。" } } }
+    },
+    "Hootz" : {
+      "localizations" : { "zh-Hans" : { "stringUnit" : { "state" : "translated", "value" : "Hootz" } } }
     },
     "Hootz is locked" : {
       "localizations" : { "zh-Hans" : { "stringUnit" : { "state" : "translated", "value" : "Hootz 已锁定" } } }
@@ -40,11 +115,23 @@
     "Import Audio" : {
       "localizations" : { "zh-Hans" : { "stringUnit" : { "state" : "translated", "value" : "导入音频" } } }
     },
+    "iPhone microphone" : {
+      "localizations" : { "zh-Hans" : { "stringUnit" : { "state" : "translated", "value" : "iPhone 麦克风" } } }
+    },
     "Library" : {
       "localizations" : { "zh-Hans" : { "stringUnit" : { "state" : "translated", "value" : "资料库" } } }
     },
+    "Library tools" : {
+      "localizations" : { "zh-Hans" : { "stringUnit" : { "state" : "translated", "value" : "资料库工具" } } }
+    },
+    "Knowledge map" : {
+      "localizations" : { "zh-Hans" : { "stringUnit" : { "state" : "translated", "value" : "知识关系图" } } }
+    },
     "Loading conversations…" : {
       "localizations" : { "zh-Hans" : { "stringUnit" : { "state" : "translated", "value" : "正在加载对话…" } } }
+    },
+    "Manage recording, processing, and the data on this iPhone." : {
+      "localizations" : { "zh-Hans" : { "stringUnit" : { "state" : "translated", "value" : "管理录音、处理流程以及这台 iPhone 上的数据。" } } }
     },
     "Map" : {
       "localizations" : { "zh-Hans" : { "stringUnit" : { "state" : "translated", "value" : "关系图" } } }
@@ -64,23 +151,44 @@
     "No conversations" : {
       "localizations" : { "zh-Hans" : { "stringUnit" : { "state" : "translated", "value" : "暂无对话" } } }
     },
+    "No transcript text was saved, so there is nothing to summarize." : {
+      "localizations" : { "zh-Hans" : { "stringUnit" : { "state" : "translated", "value" : "未保存转写文本，因此没有可总结的内容。" } } }
+    },
     "Notes" : {
       "localizations" : { "zh-Hans" : { "stringUnit" : { "state" : "translated", "value" : "笔记" } } }
     },
     "Open active recording" : {
       "localizations" : { "zh-Hans" : { "stringUnit" : { "state" : "translated", "value" : "查看当前录音" } } }
     },
+    "Open Archive" : {
+      "localizations" : { "zh-Hans" : { "stringUnit" : { "state" : "translated", "value" : "打开档案" } } }
+    },
     "Open recorder" : {
       "localizations" : { "zh-Hans" : { "stringUnit" : { "state" : "translated", "value" : "打开录音机" } } }
+    },
+    "People" : {
+      "localizations" : { "zh-Hans" : { "stringUnit" : { "state" : "translated", "value" : "人物" } } }
+    },
+    "Preferences" : {
+      "localizations" : { "zh-Hans" : { "stringUnit" : { "state" : "translated", "value" : "偏好设置" } } }
     },
     "Privacy" : {
       "localizations" : { "zh-Hans" : { "stringUnit" : { "state" : "translated", "value" : "隐私" } } }
     },
+    "Questions in English or Mandarin. Answers cite the exact moment." : {
+      "localizations" : { "zh-Hans" : { "stringUnit" : { "state" : "translated", "value" : "可用英语或普通话提问，答案会引用对应的时间点。" } } }
+    },
     "Recap" : {
       "localizations" : { "zh-Hans" : { "stringUnit" : { "state" : "translated", "value" : "回顾" } } }
     },
+    "Recent conversations" : {
+      "localizations" : { "zh-Hans" : { "stringUnit" : { "state" : "translated", "value" : "最近的对话" } } }
+    },
     "Record" : {
       "localizations" : { "zh-Hans" : { "stringUnit" : { "state" : "translated", "value" : "录音" } } }
+    },
+    "Recorded %@" : {
+      "localizations" : { "zh-Hans" : { "stringUnit" : { "state" : "translated", "value" : "已录制 %@" } } }
     },
     "Recording is still active." : {
       "localizations" : { "zh-Hans" : { "stringUnit" : { "state" : "translated", "value" : "录音仍在进行。" } } }
@@ -91,11 +199,44 @@
     "Refresh recap" : {
       "localizations" : { "zh-Hans" : { "stringUnit" : { "state" : "translated", "value" : "刷新回顾" } } }
     },
+    "Regenerate summary" : {
+      "localizations" : { "zh-Hans" : { "stringUnit" : { "state" : "translated", "value" : "重新生成摘要" } } }
+    },
+    "Scrolls to this line in the transcript" : {
+      "localizations" : { "zh-Hans" : { "stringUnit" : { "state" : "translated", "value" : "跳转到转写稿中的这一行" } } }
+    },
+    "Search" : {
+      "localizations" : { "zh-Hans" : { "stringUnit" : { "state" : "translated", "value" : "搜索" } } }
+    },
     "Settings" : {
       "localizations" : { "zh-Hans" : { "stringUnit" : { "state" : "translated", "value" : "设置" } } }
     },
+    "Search meetings and notes" : {
+      "localizations" : { "zh-Hans" : { "stringUnit" : { "state" : "translated", "value" : "搜索会议和笔记" } } }
+    },
+    "Search notes" : {
+      "localizations" : { "zh-Hans" : { "stringUnit" : { "state" : "translated", "value" : "搜索笔记" } } }
+    },
     "Summarize day" : {
       "localizations" : { "zh-Hans" : { "stringUnit" : { "state" : "translated", "value" : "总结这一天" } } }
+    },
+    "Summarize meeting" : {
+      "localizations" : { "zh-Hans" : { "stringUnit" : { "state" : "translated", "value" : "总结会议" } } }
+    },
+    "Summarizing…" : {
+      "localizations" : { "zh-Hans" : { "stringUnit" : { "state" : "translated", "value" : "正在生成摘要…" } } }
+    },
+    "Summary" : {
+      "localizations" : { "zh-Hans" : { "stringUnit" : { "state" : "translated", "value" : "摘要" } } }
+    },
+    "Tasks" : {
+      "localizations" : { "zh-Hans" : { "stringUnit" : { "state" : "translated", "value" : "待办" } } }
+    },
+    "The links saved in your notes and meetings, around one focus record." : {
+      "localizations" : { "zh-Hans" : { "stringUnit" : { "state" : "translated", "value" : "查看围绕一条记录的会议与笔记关联。" } } }
+    },
+    "Today" : {
+      "localizations" : { "zh-Hans" : { "stringUnit" : { "state" : "translated", "value" : "今天" } } }
     },
     "To review" : {
       "localizations" : { "zh-Hans" : { "stringUnit" : { "state" : "translated", "value" : "待审核" } } }
@@ -103,11 +244,29 @@
     "Transcription queue" : {
       "localizations" : { "zh-Hans" : { "stringUnit" : { "state" : "translated", "value" : "转写队列" } } }
     },
+    "Transcript" : {
+      "localizations" : { "zh-Hans" : { "stringUnit" : { "state" : "translated", "value" : "转写稿" } } }
+    },
+    "Type a few words. Matching passages from your transcripts, notes, memories and tasks appear as you type." : {
+      "localizations" : { "zh-Hans" : { "stringUnit" : { "state" : "translated", "value" : "输入关键词，即可查找转写稿、笔记、记忆和待办中的相关内容。" } } }
+    },
     "Unlock" : {
       "localizations" : { "zh-Hans" : { "stringUnit" : { "state" : "translated", "value" : "解锁" } } }
     },
+    "Verify against the transcript." : {
+      "localizations" : { "zh-Hans" : { "stringUnit" : { "state" : "translated", "value" : "请对照转写稿核实。" } } }
+    },
+    "Version" : {
+      "localizations" : { "zh-Hans" : { "stringUnit" : { "state" : "translated", "value" : "版本" } } }
+    },
     "What would you like to ask?" : {
       "localizations" : { "zh-Hans" : { "stringUnit" : { "state" : "translated", "value" : "你想问什么？" } } }
+    },
+    "Your library" : {
+      "localizations" : { "zh-Hans" : { "stringUnit" : { "state" : "translated", "value" : "你的资料库" } } }
+    },
+    "Your recordings and imported conversations will appear here." : {
+      "localizations" : { "zh-Hans" : { "stringUnit" : { "state" : "translated", "value" : "你的录音和导入的对话将显示在这里。" } } }
     }
   },
   "version" : "1.0"

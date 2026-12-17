@@ -6,12 +6,19 @@ grounded summaries, action items, day recaps, and a searchable library with
 linked notes. "Ask" answers questions over your own library with tappable
 citations to the exact transcript lines. English and Simplified Chinese.
 
-- **No account, no server, no cloud inference.** Transcription, generation
-  (Qwen3 via MLX), search, and summaries all run on-device. Model weights are
+- **No account, no server, no cloud inference.** Transcription, search, and
+  generation run on-device, with Apple Intelligence where available or Qwen3
+  via MLX for supported generation tasks. Downloadable model weights are
   downloaded from Hugging Face on first use and verified by SHA-256.
 - **iOS 27.0+**, iPhone (arm64).
 - Recording Live Activity (Lock Screen / Dynamic Island), Siri App Intents,
   device-owner app lock, and passphrase-encrypted portable backup via Files.
+
+Hootz **2.0** opens on Today and gives Archive, Assistant, and Settings their
+own destinations. Conversation details let you switch between Summary and
+Transcript. Summarize reads each transcript chunk once to draft the summary
+and extract tasks, events, and memories, then combines the chunk summaries.
+See [the Hootz 2.0 design plan](DESIGN.md) for the screen flows and release checks.
 
 > Status: personal beta. Builds are distributed as **unsigned IPAs** and
 > sideloaded with [Sideloadly](https://sideloadly.io/) using a free Apple ID.
@@ -21,7 +28,7 @@ citations to the exact transcript lines. English and Simplified Chinese.
 ### GitHub Actions (no Mac needed)
 
 1. Open the **Actions** tab → **Build unsigned IPA** → **Run workflow**.
-2. Enter the build number (`CFBundleVersion`, e.g. `37`).
+2. Enter the build number (`CFBundleVersion`, e.g. `41`).
 3. When the run finishes, download
    `HootzGate0-build<N>-unsigned.ipa` from the **Releases** page (the run
    summary and release notes carry the SHA-256).
@@ -40,13 +47,13 @@ FluidAudio Diarizer-only trait check (no TTS/Nemo resources).
 
 ```sh
 brew install xcodegen        # >= 2.46.0 required (SwiftPM package traits)
-bash prototype/build-polyglot-ipa.sh artifacts 37
+bash prototype/build-polyglot-ipa.sh artifacts 41
 ```
 
 The script generates the Xcode project from `prototype/project.yml`
 (XcodeGen), resolves the pinned Swift packages (`prototype/Package.resolved`),
 builds Release for arm64 iOS with code signing disabled, verifies the bundle,
-and packages `artifacts/HootzGate0-build37-unsigned.ipa` with its SHA-256.
+and packages `artifacts/HootzGate0-build41-unsigned.ipa` with its SHA-256.
 
 ## Installing
 
