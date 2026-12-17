@@ -237,8 +237,41 @@ derived_data="$(cd "$derived_data" && pwd)"
 echo "DerivedData: $derived_data"
 
 build_log="$(mktemp "$output_dir/hootz-polyglot-xcodebuild.XXXXXXXX")"
-# The checked-in lockfile uses Git identities. Keep hosted Xcode images from
-# mapping a Git dependency to a registry identity before checking those pins.
+# Hosted Xcode may normalize package identities differently on a fresh
+# checkout. Let it refresh the generated workspace's lockfile, then require
+# the exact same package locations and revisions before we compile.
+xcodebuild -resolvePackageDependencies \
+    -project "$proj/HootzGate0.xcodeproj" \
+    -scheme HootzGate0 \
+    -derivedDataPath "$derived_data" \
+    -packageDependencySCMToRegistryTransformation none \
+    -skipPackageUpdates \
+    -clonedSourcePackagesDirPath "$packages_dir" > "$build_log" 2>&1 || {
+        echo "Package resolution failed; log: $build_log" >&2
+        exit 1
+    }
+
+python3 - "$source_dir/Package.resolved" "$swiftpm/Package.resolved" <<'PY'
+import json
+import sys
+
+def pins(path):
+    with open(path, encoding="utf-8") as file:
+        return {
+            (pin["kind"], pin["location"].lower().removesuffix(".git"), pin["state"].get("version"),
+             pin["state"].get("revision"), pin["state"].get("branch"))
+            for pin in json.load(file)["pins"]
+        }
+
+expected, resolved = map(pins, sys.argv[1:])
+if expected != resolved:
+    for pin in sorted(expected - resolved, key=repr):
+        print(f"Missing pinned dependency: {pin}", file=sys.stderr)
+    for pin in sorted(resolved - expected, key=repr):
+        print(f"Unexpected resolved dependency: {pin}", file=sys.stderr)
+    sys.exit("Resolved dependencies differ from the checked-in pins.")
+PY
+
 xcodebuild -project "$proj/HootzGate0.xcodeproj" \
     -scheme HootzGate0 \
     -sdk iphoneos \
@@ -250,7 +283,7 @@ xcodebuild -project "$proj/HootzGate0.xcodeproj" \
     -clonedSourcePackagesDirPath "$packages_dir" \
     CODE_SIGNING_ALLOWED=NO \
     CURRENT_PROJECT_VERSION="$build" \
-    build > "$build_log" 2>&1 || {
+    build >> "$build_log" 2>&1 || {
         echo "xcodebuild failed; log: $build_log" >&2
         exit 1
     }
