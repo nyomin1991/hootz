@@ -89,6 +89,7 @@ jobs:
         run: |
           for log in "$RUNNER_TEMP"/artifacts/hootz-polyglot-xcodebuild.*; do
             if [ -f "$log" ]; then
+              grep -nE '(^|[[:space:]])(fatal )?error:|BUILD FAILED' "$log" || true
               echo "== $log (last 400 lines) =="
               tail -n 400 "$log"
             fi

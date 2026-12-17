@@ -237,12 +237,15 @@ derived_data="$(cd "$derived_data" && pwd)"
 echo "DerivedData: $derived_data"
 
 build_log="$(mktemp "$output_dir/hootz-polyglot-xcodebuild.XXXXXXXX")"
+# The checked-in lockfile uses Git identities. Keep hosted Xcode images from
+# mapping a Git dependency to a registry identity before checking those pins.
 xcodebuild -project "$proj/HootzGate0.xcodeproj" \
     -scheme HootzGate0 \
     -sdk iphoneos \
     -configuration Release \
     -destination 'generic/platform=iOS' \
     -derivedDataPath "$derived_data" \
+    -packageDependencySCMToRegistryTransformation none \
     -disableAutomaticPackageResolution \
     -clonedSourcePackagesDirPath "$packages_dir" \
     CODE_SIGNING_ALLOWED=NO \
