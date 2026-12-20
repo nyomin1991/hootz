@@ -105,6 +105,19 @@ jobs:
             -o "$RUNNER_TEMP/hootz-check-summary"
           "$RUNNER_TEMP/hootz-check-summary"
 
+      - name: Check downstream ledger and highlight harnesses
+        run: |
+          xcrun swiftc -parse-as-library prototype/DownstreamModels.swift \
+            prototype/DownstreamLedger.swift prototype/check-downstream-ledger.swift \
+            -lsqlite3 -o "$RUNNER_TEMP/hootz-check-downstream-ledger"
+          "$RUNNER_TEMP/hootz-check-downstream-ledger"
+
+          xcrun swiftc -parse-as-library -D DOWNSTREAM_HIGHLIGHTS_HARNESS \
+            prototype/DownstreamModels.swift prototype/DownstreamHighlights.swift \
+            prototype/check-downstream-highlights.swift \
+            -o "$RUNNER_TEMP/hootz-check-downstream-highlights"
+          "$RUNNER_TEMP/hootz-check-downstream-highlights"
+
       - name: Build unsigned IPA (full post-build verification runs inside the script)
         run: bash prototype/build-polyglot-ipa.sh "$RUNNER_TEMP/artifacts" "$BUILD_NUMBER"
 

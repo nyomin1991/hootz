@@ -682,6 +682,7 @@ final class SpeechEngineSettings {
             guard newValue != prefersAppleIntelligenceBacking else { return }
             prefersAppleIntelligenceBacking = newValue
             UserDefaults.standard.set(newValue, forKey: Self.prefersAppleIntelligenceKey)
+            DownstreamService.noteCapabilityChanged()
         }
     }
 

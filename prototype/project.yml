@@ -9,7 +9,7 @@ options:
   minimumXcodeGenVersion: "2.46.0"
 settings:
   base:
-    CURRENT_PROJECT_VERSION: "41"
+    CURRENT_PROJECT_VERSION: "42"
     MARKETING_VERSION: "2.0"
 packages:
   MLXAudio:
@@ -94,6 +94,17 @@ targets:
       - BetaMemoriesView.swift
       - MemorySearch.swift
       - KnowledgeMapView.swift
+      # Downstream orchestrator (Build 42): shared contract, SQLite ledger,
+      # range planning + on-device inference, the scheduling coordinator, and
+      # the app-facing façade that wires them into transcript promotion. The
+      # standalone `check-downstream-ledger.swift` harness is compiled ad hoc
+      # on macOS, not into the app target.
+      - DownstreamModels.swift
+      - DownstreamLedger.swift
+      - DownstreamInference.swift
+      - DownstreamCoordinator.swift
+      - DownstreamService.swift
+      - DownstreamHighlights.swift
       # Recording Live Activity, app side. The attributes and intents files are
       # the shared contract and are also compiled into HootzRecordingActivity.
       - live-activity/RecordingActivityAttributes.swift

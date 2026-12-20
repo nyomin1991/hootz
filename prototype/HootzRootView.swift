@@ -233,6 +233,7 @@ struct HootzRootView: View {
         }
         .onReceive(NotificationCenter.default.publisher(for: UIApplication.didBecomeActiveNotification)) { _ in
             probe.resumeAutomaticTranscription()
+            DownstreamService.noteForeground()
         }
         .onChange(of: HootzSiriRouter.shared.pending) { _, _ in
             applyPendingSiriRoute()

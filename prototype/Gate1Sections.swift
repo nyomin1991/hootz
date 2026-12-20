@@ -1775,6 +1775,9 @@ final class SpeechProbe {
             Self.invalidatingRecaps(forDayKeys: affectedRecapDays, in: &updated)
         }
         try persist(updated, meetingRowsChanged: !addedMeetings.isEmpty)
+        if !addedMeetings.isEmpty {
+            DownstreamService.noteLibraryRestored(addedMeetings)
+        }
         if !affectedRecapDays.isEmpty {
             scheduleEditedDayRecapRefresh(dayKeys: affectedRecapDays)
         }
@@ -3914,6 +3917,7 @@ final class SpeechProbe {
             if existingMeetingHasText {
                 wakePostTranscriptionWork()
                 retireAutoEligibleCompletedAudio()
+                DownstreamService.noteCommitted(existing)
             }
             return existing
         }
@@ -3957,6 +3961,7 @@ final class SpeechProbe {
         scheduleEditedDayRecapRefresh(dayKeys: affectedRecapDays)
         wakePostTranscriptionWork()
         retireAutoEligibleCompletedAudio()
+        DownstreamService.noteCommitted(meeting)
         return meeting
     }
 
@@ -5368,6 +5373,7 @@ final class SpeechProbe {
         // invalidated in the source commit above; rebuild only those days
         // off-main against current evidence.
         scheduleEditedDayRecapRefresh(dayKeys: affectedRecapDays)
+        DownstreamService.noteDeleted(meetingID: id)
     }
 
     func saveNote(_ note: NoteRecord) throws {
@@ -5633,7 +5639,10 @@ final class SpeechProbe {
         // line no longer triggers a synchronous library-wide recap pass.
         Self.invalidatingRecaps(forDayKeys: affectedRecapDays, in: &updated)
         try persist(updated)
-        if textChanged { scheduleEditedDayRecapRefresh(dayKeys: affectedRecapDays) }
+        if textChanged {
+            scheduleEditedDayRecapRefresh(dayKeys: affectedRecapDays)
+            DownstreamService.noteRevised(updated.meetings[meetingIndex])
+        }
     }
 
     /// Takes back the most recent accepted text correction for this meeting,
@@ -5691,6 +5700,7 @@ final class SpeechProbe {
         Self.invalidatingRecaps(forDayKeys: affectedRecapDays, in: &updated)
         try persist(updated)
         scheduleEditedDayRecapRefresh(dayKeys: affectedRecapDays)
+        DownstreamService.noteRevised(updated.meetings[meetingIndex])
         return segment.id
     }
 
