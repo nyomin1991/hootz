@@ -1898,7 +1898,7 @@ enum MemorySearch {
 
     private static let changeMarkerTokens: Set<String> = [
         "changed", "change", "changes", "instead", "actually", "reversed",
-        "reversal", "later", "updated", "update", "revised", "superseded"
+        "reversal", "later", "updated", "update", "superseded"
     ]
 
     private static let changeMarkerPhrases: [String] = [
