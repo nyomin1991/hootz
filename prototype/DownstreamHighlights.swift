@@ -132,7 +132,7 @@ struct DownstreamHighlightsJSON: Codable, Equatable, Sendable {
 extension DownstreamHighlight {
     /// Convert one strict-JSON highlight into the contract shape.
     init(_ wire: DownstreamHighlightJSON) {
-        self.init(kind: wire.kind, line: wire.line)
+        self.init(line: wire.line, kind: wire.kind)
     }
 }
 
@@ -363,8 +363,8 @@ extension DownstreamHighlights {
     init(_ generated: GeneratedDownstreamHighlights) {
         self.init(highlights: generated.highlights.map { highlight in
             DownstreamHighlight(
-                kind: DownstreamHighlightKind(highlight.kind),
-                line: highlight.line
+                line: highlight.line,
+                kind: DownstreamHighlightKind(highlight.kind)
             )
         })
     }
