@@ -228,6 +228,7 @@ struct BetaMeetingView: View {
                     scroll.scrollTo(focusSegmentID, anchor: .center)
                 }
             }
+            .onDisappear { TranscriptPlayback.stop() }
             .sheet(item: $newNote) { BetaNoteEditor(probe: probe, note: $0) }
             .sheet(item: $editing) { segment in
                 NavigationStack {
@@ -2251,6 +2252,7 @@ struct BetaMeetingView: View {
     ) -> some View {
         let rows = lookup.timelineRows
         let groups = turnGroups(from: rows)
+        let hasRetainedAudio = TranscriptPlayback.audioURL(for: meeting) != nil
         return Section {
             if let correction = meeting.undoableCorrection {
                 let stamp = lookup.segment(for: correction.segmentID)?.displayStamp
@@ -2286,14 +2288,29 @@ struct BetaMeetingView: View {
                 .fixedSize(horizontal: false, vertical: true)
                 .meetingRow()
             }
+            if !hasRetainedAudio, !rows.isEmpty {
+                // Transcript-only cue: no play affordance is shown anywhere on
+                // the page when the audio was removed or never retained.
+                Label(
+                    "Transcript only — audio for this recording isn't retained.",
+                    systemImage: "speaker.slash"
+                )
+                .font(.footnote)
+                .foregroundStyle(PopiStyle.secondaryInk)
+                .fixedSize(horizontal: false, vertical: true)
+                .meetingRow()
+                .accessibilityElement(children: .combine)
+            }
             ForEach(groups) { group in
-                turnHeaderRow(group, in: meeting)
+                turnHeaderRow(group, in: meeting, hasRetainedAudio: hasRetainedAudio)
                 transcriptParagraph(group, in: meeting)
             }
         } header: {
             sectionHeader("Transcript", anchor: .transcript)
         } footer: {
-            Text("Tap a speaker label to name it. Overlapping language passes belong to the same conversation.")
+            Text(hasRetainedAudio
+                ? "Tap a speaker paragraph's header to play its audio. Tap a speaker label to name it. Overlapping language passes belong to the same conversation."
+                : "Tap a speaker label to name it. Overlapping language passes belong to the same conversation.")
         }
     }
 
@@ -2339,29 +2356,72 @@ struct BetaMeetingView: View {
     /// visual hierarchy on the ruled page: a hairline rule above, the speaker
     /// name at reading weight, and the turn's real time range trailing in
     /// monospaced digits.
-    private func turnHeaderRow(_ group: TranscriptTurnGroup, in meeting: MeetingRecord) -> some View {
-        VStack(alignment: .leading, spacing: 2) {
+    private func turnHeaderRow(
+        _ group: TranscriptTurnGroup,
+        in meeting: MeetingRecord,
+        hasRetainedAudio: Bool
+    ) -> some View {
+        // Tap-to-play rides on the existing header only when retained audio is
+        // still on disk and this paragraph has a real recorded start; with no
+        // audio (or no timestamp) the header renders exactly as before.
+        let playStart = hasRetainedAudio ? group.start : nil
+        return VStack(alignment: .leading, spacing: 2) {
             Rectangle()
                 .fill(PopiStyle.rule)
                 .frame(height: 0.5)
                 .accessibilityHidden(true)
-            HStack(alignment: .firstTextBaseline, spacing: 8) {
-                Text(turnSpeakerLabel(group, in: meeting))
-                    .font(.subheadline.weight(.semibold))
-                    .foregroundStyle(
-                        group.speakerTurnID == nil ? PopiStyle.secondaryInk : PopiStyle.jade
-                    )
-                Spacer(minLength: 8)
-                if let range = turnRangeText(group) {
-                    Text(range)
-                        .font(.caption.monospacedDigit())
-                        .foregroundStyle(PopiStyle.secondaryInk)
+            if let playStart {
+                Button {
+                    Task { @MainActor in
+                        _ = await TranscriptPlayback.play(meeting: meeting, at: playStart)
+                    }
+                } label: {
+                    turnHeaderContent(group, in: meeting, showsPlayback: true)
+                        .frame(minHeight: 36, alignment: .leading)
+                        .contentShape(Rectangle())
                 }
+                .buttonStyle(.plain)
+                .accessibilityLabel(
+                    "Play \(turnSpeakerLabel(group, in: meeting)) from "
+                        + (TranscriptTiming.clockString(playStart) ?? "the start")
+                )
+                .accessibilityHint("Plays this speaker's paragraph from its first timestamp")
+            } else {
+                turnHeaderContent(group, in: meeting, showsPlayback: false)
+                    .accessibilityElement(children: .combine)
             }
-            .accessibilityElement(children: .combine)
         }
         .padding(.top, 10)
         .meetingRow(top: 10, bottom: 0)
+    }
+
+    /// The turn header's label, optional real time range, and (only when the
+    /// audio is retained) a small play glyph marking the header as playable.
+    @ViewBuilder
+    private func turnHeaderContent(
+        _ group: TranscriptTurnGroup,
+        in meeting: MeetingRecord,
+        showsPlayback: Bool
+    ) -> some View {
+        HStack(alignment: .firstTextBaseline, spacing: 8) {
+            Text(turnSpeakerLabel(group, in: meeting))
+                .font(.subheadline.weight(.semibold))
+                .foregroundStyle(
+                    group.speakerTurnID == nil ? PopiStyle.secondaryInk : PopiStyle.jade
+                )
+            Spacer(minLength: 8)
+            if let range = turnRangeText(group) {
+                Text(range)
+                    .font(.caption.monospacedDigit())
+                    .foregroundStyle(PopiStyle.secondaryInk)
+            }
+            if showsPlayback {
+                Image(systemName: "play.circle")
+                    .font(.footnote.weight(.semibold))
+                    .foregroundStyle(PopiStyle.jade)
+                    .accessibilityHidden(true)
+            }
+        }
     }
 
     /// The turn's attribution label: the confirmed name for its ordinal, the

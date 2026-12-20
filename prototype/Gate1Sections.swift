@@ -7349,30 +7349,11 @@ final class SpeechProbe {
         try persist(updated)
     }
 
-    /// Maps reconciled downstream occurrences onto unconfirmed, cited action
-    /// items. Open/pending/blocked/decided become tasks; done/cancelled are
-    /// history (kept as evidence, not shown as current work). The subject is
-    /// the verbatim trigger line — a usable provisional label, never reworded.
-    private static func actionItems(from occurrences: [DownstreamWriteback.Occurrence]) -> [ProposedActionItem] {
-        occurrences.compactMap { occurrence in
-            let text = occurrence.subject.trimmingCharacters(in: .whitespacesAndNewlines)
-            guard !text.isEmpty else { return nil }
-            switch occurrence.state {
-            case .open, .blocked, .pending, .decided:
-                return ProposedActionItem(
-                    id: UUID(), text: text, evidence: text,
-                    sourceID: occurrence.segmentID, sourceText: text,
-                    confirmed: false
-                )
-            case .done, .cancelled:
-                return nil
-            }
-        }
-    }
-
-    /// The evidence-ready callback: once a source's change scan is fully
-    /// covered, reconcile its observations and write the resulting tasks into
-    /// the meeting's action items. Idempotent — `ActionItemTriage.plan` merges
+    /// The evidence-ready callback: once a source's change scan is fully covered,
+    /// reconcile its observations and write the resulting tasks into the
+    /// meeting's action items. The mapping derives a deterministic owner and
+    /// due date from the verbatim trigger line (CommitmentSpotter) and skips
+    /// completed/cancelled history. Idempotent — `ActionItemTriage.plan` merges
     /// by subject, so a re-fire never duplicates.
     func applyDownstreamEvidence(sourceID: String) async {
         guard DownstreamService.isEnabled else { return }
@@ -7382,7 +7363,13 @@ final class SpeechProbe {
         guard coverage.total > 0, coverage.done >= coverage.total else { return }
         let occurrences = await DownstreamService.shared.occurrences(sourceID: sourceID)
         guard !occurrences.isEmpty else { return }
-        let items = Self.actionItems(from: occurrences)
+        guard let meeting = store.meetings.first(where: { $0.id == meetingID }) else { return }
+        let mapped = DownstreamActionMapping.map(
+            occurrences,
+            referenceDate: meeting.createdAt,
+            calendar: .current
+        )
+        let items = DownstreamActionMapping.proposedItems(mapped.filter { !$0.completed })
         guard !items.isEmpty else { return }
         try? saveActionItems(items, for: meetingID)
     }
