@@ -2465,7 +2465,6 @@ private struct HootzQueueStatusRow: View {
 /// Counts-only view model for the Today "Evidence-first scan" section. One
 /// entry per today meeting whose downstream source has indexed segments; no
 /// job ids and no transcript text ever cross this seam.
-@MainActor
 private enum HootzScanStatus {
     struct Entry: Identifiable, Equatable {
         let id: UUID

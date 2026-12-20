@@ -1696,7 +1696,7 @@ private func knowledgeDownstreamSections(
     let resolvedEdges = edges
         .filter { nodesByID[$0.from] != nil && nodesByID[$0.to] != nil }
         .sorted { $0.id < $1.id }
-    Group {
+    return Group {
         if !nodes.isEmpty {
             ForEach(knowledgeDownstreamGroups(nodes)) { group in
                 Section {
