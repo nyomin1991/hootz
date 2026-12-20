@@ -2610,21 +2610,47 @@ private struct HootzTodayScanSection: View {
 /// thin jade progress bar. Never shows a job id or transcript text.
 private struct HootzScanProgressRow: View {
     let entry: HootzScanStatus.Entry
+    @State private var processing = false
 
     var body: some View {
-        VStack(alignment: .leading, spacing: 4) {
-            Text(entry.title)
-                .font(.subheadline.weight(.semibold))
-                .foregroundStyle(PopiStyle.ink)
-                .lineLimit(1)
-            Text(entry.progressText)
-                .font(.caption.monospacedDigit())
-                .foregroundStyle(PopiStyle.secondaryInk)
+        VStack(alignment: .leading, spacing: 6) {
+            HStack(alignment: .firstTextBaseline) {
+                VStack(alignment: .leading, spacing: 2) {
+                    Text(entry.title)
+                        .font(.subheadline.weight(.semibold))
+                        .foregroundStyle(PopiStyle.ink)
+                        .lineLimit(1)
+                    Text(entry.progressText)
+                        .font(.caption.monospacedDigit())
+                        .foregroundStyle(PopiStyle.secondaryInk)
+                }
+                Spacer(minLength: 8)
+                Button {
+                    processing = true
+                    Task {
+                        await DownstreamService.shared.processNow(
+                            sourceID: "meeting.\(entry.id.uuidString)"
+                        )
+                        processing = false
+                    }
+                } label: {
+                    if processing {
+                        ProgressView().controlSize(.small)
+                    } else {
+                        Label("Process now", systemImage: "arrow.clockwise")
+                            .font(.caption.weight(.medium))
+                    }
+                }
+                .buttonStyle(.borderless)
+                .tint(PopiStyle.jade)
+                .disabled(processing)
+                .accessibilityLabel("Process now for \(entry.title)")
+            }
             ProgressView(value: entry.fraction)
                 .tint(PopiStyle.jade)
                 .accessibilityHidden(true)
         }
-        .accessibilityElement(children: .ignore)
+        .accessibilityElement(children: .contain)
         .accessibilityLabel("\(entry.title). Evidence-first scan \(entry.progressText)")
     }
 }
