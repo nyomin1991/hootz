@@ -16,7 +16,7 @@ on:
       runner:
         description: "Avrea M5 Max (uses the $12/mo free credit) or GitHub hosted (free, slower)"
         type: choice
-        default: avrea-macos-27-16-vcpu
+        default: avrea-macos-27-8-vcpu
         options:
           - avrea-macos-27-16-vcpu
           - avrea-macos-27-8-vcpu

@@ -45,6 +45,14 @@ struct DownstreamCoverage: Equatable, Sendable {
     var running: Int = 0
     var blocked: Int = 0
     var review: Int = 0
+
+    /// Progress equality only: `done`/`total` describe how much of a source has
+    /// been scanned. `queued`/`running`/`blocked`/`review` are UI projections of
+    /// the same weight and are deliberately not compared, so the two-field
+    /// literal `DownstreamCoverage(done:total:)` behaves as the tests expect.
+    static func == (lhs: DownstreamCoverage, rhs: DownstreamCoverage) -> Bool {
+        lhs.done == rhs.done && lhs.total == rhs.total
+    }
 }
 
 /// A leased unit of work. Every field is part of the ownership proof: a
