@@ -5353,6 +5353,23 @@ final class SpeechProbe {
                     queue[index].audioRemovedAt = Date()
                     jobsAudioToRemove.append(queue[index])
                 }
+                // A deleted meeting must forget its import identity so the same
+                // file is importable again: write the durable adoption tombstone
+                // and, since that does not by itself unblock `stage()`'s SHA-256
+                // dedup, also drop the committed manifest. Retained audio stays;
+                // only `manifest.json` is removed.
+                if let candidateID = queue[index].locator.importCandidateID {
+                    var retired = updated.retiredImportCandidateIDs ?? []
+                    if !retired.contains(candidateID) {
+                        retired.append(candidateID)
+                        retired.sort { $0.uuidString < $1.uuidString }
+                        updated.retiredImportCandidateIDs = retired
+                    }
+                    let manifestURL = AudioImportStore.defaultRootDirectory
+                        .appending(path: candidateID.uuidString, directoryHint: .isDirectory)
+                        .appending(path: AudioImportStore.manifestFileName)
+                    try? FileManager.default.removeItem(at: manifestURL)
+                }
             }
             if queueChanged { updated.transcriptionQueue = queue }
         }
