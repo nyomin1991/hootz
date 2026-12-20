@@ -168,8 +168,8 @@ enum DownstreamHighlightKind: String, Codable, CaseIterable, Sendable {
 /// and its kind. Mirrors `DownstreamPick`'s numbering so the model never
 /// authors database ids or long quotes.
 struct DownstreamHighlight: Codable, Equatable, Sendable {
-    var line: Int
     var kind: DownstreamHighlightKind
+    var line: Int
 
     /// Resolves to the 0-based segment index: request-local line 1 == core.lo.
     func segmentIndex(in core: DownstreamCoreRange) -> Int {
