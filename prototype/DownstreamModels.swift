@@ -164,9 +164,7 @@ enum DownstreamHighlightKind: String, Codable, CaseIterable, Sendable {
     case risk
 }
 
-/// One model-selected knowledge highlight: a request-local 1-based CORE line
-/// and its kind. Mirrors `DownstreamPick`'s numbering so the model never
-/// authors database ids or long quotes.
+/// One knowledge highlight: the request-local CORE line and its kind.
 struct DownstreamHighlight: Codable, Equatable, Sendable {
     var kind: DownstreamHighlightKind
     var line: Int
@@ -185,6 +183,18 @@ struct DownstreamHighlights: Codable, Equatable, Sendable {
     /// At most three salient passages per topic/window. Also the Apple
     /// `.maximumCount` guide and the Qwen JSON contract cap.
     static let maximumHighlights = 3
+}
+
+/// One observation as stored plus its exact transcript text, for the writeback
+/// layer that turns verified observations back into user-visible output. Not a
+/// persisted row — a read shape shared by the ledger and the writeback.
+struct DownstreamStoredObservation: Equatable, Sendable {
+    let trackKey: String
+    let kind: DownstreamChangeKind
+    let index: Int
+    let segmentID: String
+    let speakerOrdinal: Int?
+    let text: String
 }
 
 // MARK: - Job model

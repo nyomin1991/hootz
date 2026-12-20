@@ -3461,8 +3461,8 @@ private struct HootzSettingsView: View {
     private let version = Bundle.main.object(forInfoDictionaryKey: "CFBundleShortVersionString")
         as? String ?? "unknown"
 
-    /// Pilot gate for the downstream (evidence-first) orchestrator. Off by
-    /// default; mirrors `DownstreamService.isEnabled` through UserDefaults.
+    /// Gate for the downstream (evidence-first) orchestrator, on by default;
+    /// mirrors `DownstreamService.isEnabled` through UserDefaults.
     private var downstreamEnabledBinding: Binding<Bool> {
         Binding(
             get: { DownstreamService.isEnabled },
@@ -3472,8 +3472,8 @@ private struct HootzSettingsView: View {
 
     private var downstreamSection: some View {
         Section {
-            Toggle("Evidence-first processing (pilot)", isOn: downstreamEnabledBinding)
-            Text("Scans transcripts for cited decisions, tasks, and changes before writing the summary. Off by default; enabling starts resumable on-device scans after each import.")
+            Toggle("Evidence-first processing", isOn: downstreamEnabledBinding)
+            Text("Scans transcripts for cited decisions, tasks, and changes before writing the summary. On by default; disable to fall back to whole-chunk summarization.")
                 .font(.caption)
                 .foregroundStyle(.secondary)
         } header: { Text("Downstream orchestrator") }

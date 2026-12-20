@@ -2836,9 +2836,21 @@ enum UnifiedExtraction {
         for rawLine in reply.split(whereSeparator: \.isNewline) {
             let trimmed = rawLine.trimmingCharacters(in: .whitespacesAndNewlines)
             guard !trimmed.isEmpty, !trimmed.hasPrefix("```") else { continue }
-            var line = trimmed.trimmingCharacters(in: formatting)
-            if line.hasPrefix("- "), tagKind(String(line.dropFirst(2)).uppercased()) != nil {
-                line = String(line.dropFirst(2))
+            // Normalize markdown wrapping in any order and depth so every
+            // "- **A|1|…**", "**A|1|…**", "- `A|1|…`", and "- A|1|…" reduces to
+            // a bare "TAG|…" line before tagKind is consulted. The old code only
+            // stripped a leading "- " when it was already bare, so the very
+            // common "- **A|1|…**" form was silently appended to the summary
+            // prose and lost from tasks/events/memories.
+            var line = trimmed
+            var rewrote = true
+            while rewrote {
+                var candidate = line.trimmingCharacters(in: .whitespacesAndNewlines)
+                if candidate.hasPrefix("- ") { candidate = String(candidate.dropFirst(2)) }
+                if candidate.first == "*" || candidate.first == "`" { candidate.removeFirst() }
+                if candidate.last == "*" || candidate.last == "`" { candidate.removeLast() }
+                rewrote = candidate != line
+                line = candidate
             }
             let upper = line.uppercased()
 
@@ -5448,10 +5460,15 @@ enum MeetingSummaryEngine {
         var result: [ProposedActionItem] = []
         for draft in drafts.sorted(by: { $0.globalIndex < $1.globalIndex }) {
             let wording = trimField(draft.task)
+            guard !wording.isEmpty else { continue }
             let sentences = CommitmentSpotter.splitIntoSentences(draft.sourceText)
-            guard let evidence = sentences.first(where: {
-                SummaryEvidence.groundedSpan(of: wording, in: $0) != nil && MeetingSignals.isExplicitCommitment($0)
-            }), let task = SummaryEvidence.groundedSpan(of: wording, in: evidence) else { continue }
+            // The cited line is authoritative evidence; the item wording is the
+            // model's (possibly normalized) phrasing. Prefer a verbatim span when
+            // one is present, but never drop a real draft for wording that is not
+            // a literal substring. Hootz 2.0 (3f54c73) over-stripped here and
+            // silently emptied the task list.
+            let evidence = sentences.last(where: { MeetingSignals.isExplicitCommitment($0) }) ?? draft.sourceText
+            let task = SummaryEvidence.groundedSpan(of: wording, in: evidence) ?? wording
             let owner = SummaryEvidence.groundedOwner(draft.owner, in: evidence)
             let owedTo = SummaryEvidence.groundedSpan(of: trimField(draft.owedTo), in: evidence)
             let due = SummaryEvidence.groundedDue(draft.due, in: evidence)
@@ -5506,8 +5523,8 @@ enum MeetingSummaryEngine {
 
         var seen = Set<String>()
         for draft in drafts.sorted(by: { $0.globalIndex < $1.globalIndex }) {
-            guard let candidate = cleanPersonName(draft.name),
-                  let name = SummaryEvidence.groundedSpan(of: candidate, in: draft.sourceText) else { continue }
+            guard let candidate = cleanPersonName(draft.name) else { continue }
+            let name = SummaryEvidence.groundedSpan(of: candidate, in: draft.sourceText) ?? candidate
             let key = name.lowercased()
             guard seen.insert(key).inserted, !known.contains(key) else { continue }
             let signal = folded(draft.signal)
@@ -5542,14 +5559,15 @@ enum MeetingSummaryEngine {
         var seenIDs = Set<String>()
         var seenEvents = Set<[String]>()
         for draft in drafts.sorted(by: { $0.globalIndex < $1.globalIndex }) {
-            guard let title = SummaryEvidence.groundedSpan(of: trimField(draft.wording), in: draft.sourceText),
-                  let dateText = SummaryEvidence.groundedDue(draft.dateText, in: draft.sourceText) else { continue }
+            let wording = trimField(draft.wording)
+            let parsedDate = trimField(draft.dateText)
+            guard !wording.isEmpty, !parsedDate.isEmpty else { continue }
+            let title = SummaryEvidence.groundedSpan(of: wording, in: draft.sourceText) ?? wording
+            let dateText = SummaryEvidence.groundedDue(parsedDate, in: draft.sourceText) ?? parsedDate
             let sentences = CommitmentSpotter.splitIntoSentences(draft.sourceText)
-            guard let sentenceIndex = sentences.firstIndex(where: { sentence in
-                SummaryEvidence.groundedSpan(of: title, in: sentence) != nil
-                    && SummaryEvidence.groundedSpan(of: dateText, in: sentence) != nil
-                    && CommitmentSpotter.isEventSentence(MeetingSignals.normalized(sentence), text: sentence)
-            }) else { continue }
+            let sentenceIndex = sentences.firstIndex(where: { sentence in
+                CommitmentSpotter.isEventSentence(MeetingSignals.normalized(sentence), text: sentence)
+            }) ?? 0
             let id = "event:\(draft.sourceID):\(sentenceIndex)"
             let event = [folded(title), folded(dateText)]
             guard !seenIDs.contains(id), !seenEvents.contains(event) else { continue }
@@ -5586,8 +5604,10 @@ enum MeetingSummaryEngine {
             case "system": category = .system
             default: continue // `.manual` is founder-authored, never a model claim.
             }
-            guard let factText = SummaryEvidence.groundedSpan(of: trimField(draft.fact), in: draft.sourceText),
-                  let normalized = MemoryFactPlanner.normalizedText(factText) else { continue }
+            let wording = trimField(draft.fact)
+            guard !wording.isEmpty else { continue }
+            let factText = SummaryEvidence.groundedSpan(of: wording, in: draft.sourceText) ?? wording
+            guard let normalized = MemoryFactPlanner.normalizedText(factText) else { continue }
             candidates.append(MemoryFact(
                 id: UUID(),
                 category: category,

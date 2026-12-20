@@ -2362,6 +2362,11 @@ final class SpeechProbe {
     }
 
     func restore() {
+        // Idempotent, cheap: keep the downstream writeback callback pointed at
+        // this probe so a completed change scan writes its tasks back here.
+        DownstreamService.onEvidenceReady = { [weak self] sourceID in
+            Task { @MainActor in await self?.applyDownstreamEvidence(sourceID: sourceID) }
+        }
         guard !recording, !busy else { return }
         let signposter = Self.librarySignposter
         let interval = signposter.beginInterval("Restore library", id: signposter.makeSignpostID())
@@ -4753,10 +4758,14 @@ final class SpeechProbe {
     ) async -> ImportJobOutcome {
         #if PERSONAL_BETA && canImport(MLXAudioSTT)
         guard SpeechEngineSettings.isPolyglotModelInstalled() else {
+            // Same rule as Parakeet: a missing model must keep the import in the
+            // queue (awaiting retry), never terminally fail it, so it reappears
+            // and auto-recovers once the download finishes.
             return failClaimedImportJob(
                 jobID: jobID, claimID: claimID, kind: .engineUnavailable,
-                message: "The Polyglot-Lion model is not downloaded. Download it in Settings, then retry this job.",
-                retryable: false
+                message: "The Polyglot-Lion model is not downloaded yet. Download it in Settings; this job retries automatically.",
+                retryable: true,
+                retryAfter: Date().addingTimeInterval(120)
             )
         }
         let reader: CapturePartReader
@@ -4856,10 +4865,15 @@ final class SpeechProbe {
     ) async -> ImportJobOutcome {
         #if PERSONAL_BETA && canImport(FluidAudio)
         guard SpeechEngineSettings.isParakeetUltraModelInstalled() else {
+            // A missing model must keep the import in the queue, not fail it
+            // terminally: the job stays "awaiting retry" and auto-recovers the
+            // moment the download finishes, instead of vanishing to "Needs
+            // attention" and never reappearing in the transcription queue.
             return failClaimedImportJob(
                 jobID: jobID, claimID: claimID, kind: .engineUnavailable,
-                message: "The Parakeet Ultra model is not downloaded. Download it in Settings, then retry this job.",
-                retryable: false
+                message: "The Parakeet Ultra model is not downloaded yet. Download it in Settings; this job retries automatically.",
+                retryable: true,
+                retryAfter: Date().addingTimeInterval(120)
             )
         }
         let reader: CapturePartReader
@@ -7333,6 +7347,44 @@ final class SpeechProbe {
             proposed: items
         )
         try persist(updated)
+    }
+
+    /// Maps reconciled downstream occurrences onto unconfirmed, cited action
+    /// items. Open/pending/blocked/decided become tasks; done/cancelled are
+    /// history (kept as evidence, not shown as current work). The subject is
+    /// the verbatim trigger line — a usable provisional label, never reworded.
+    private static func actionItems(from occurrences: [DownstreamWriteback.Occurrence]) -> [ProposedActionItem] {
+        occurrences.compactMap { occurrence in
+            let text = occurrence.subject.trimmingCharacters(in: .whitespacesAndNewlines)
+            guard !text.isEmpty else { return nil }
+            switch occurrence.state {
+            case .open, .blocked, .pending, .decided:
+                return ProposedActionItem(
+                    id: UUID(), text: text, evidence: text,
+                    sourceID: occurrence.segmentID, sourceText: text,
+                    confirmed: false
+                )
+            case .done, .cancelled:
+                return nil
+            }
+        }
+    }
+
+    /// The evidence-ready callback: once a source's change scan is fully
+    /// covered, reconcile its observations and write the resulting tasks into
+    /// the meeting's action items. Idempotent — `ActionItemTriage.plan` merges
+    /// by subject, so a re-fire never duplicates.
+    func applyDownstreamEvidence(sourceID: String) async {
+        guard DownstreamService.isEnabled else { return }
+        guard sourceID.hasPrefix("meeting."),
+              let meetingID = UUID(uuidString: String(sourceID.dropFirst("meeting.".count))) else { return }
+        let coverage = await DownstreamService.shared.coverage(sourceID: sourceID)
+        guard coverage.total > 0, coverage.done >= coverage.total else { return }
+        let occurrences = await DownstreamService.shared.occurrences(sourceID: sourceID)
+        guard !occurrences.isEmpty else { return }
+        let items = Self.actionItems(from: occurrences)
+        guard !items.isEmpty else { return }
+        try? saveActionItems(items, for: meetingID)
     }
 
     /// Local confirmation: marks one suggestion confirmed so regeneration

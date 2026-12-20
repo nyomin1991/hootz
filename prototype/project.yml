@@ -9,7 +9,7 @@ options:
   minimumXcodeGenVersion: "2.46.0"
 settings:
   base:
-    CURRENT_PROJECT_VERSION: "42"
+    CURRENT_PROJECT_VERSION: "44"
     MARKETING_VERSION: "2.0"
 packages:
   MLXAudio:
@@ -105,6 +105,7 @@ targets:
       - DownstreamCoordinator.swift
       - DownstreamService.swift
       - DownstreamHighlights.swift
+      - DownstreamWriteback.swift
       # Recording Live Activity, app side. The attributes and intents files are
       # the shared contract and are also compiled into HootzRecordingActivity.
       - live-activity/RecordingActivityAttributes.swift

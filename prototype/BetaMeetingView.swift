@@ -2231,13 +2231,17 @@ struct BetaMeetingView: View {
     // MARK: - Transcript
 
     /// Every recognition pass in one chronological timeline
-    /// (`MeetingRecord.timelineRows`), now grouped into contiguous speaker
-    /// turns. Rows keep their stable citation ids and their stored order; a
-    /// turn breaks only where the stored speaker identity changes, so an
-    /// anonymous "Speaker 1" or an unattributed line is never reassigned to a
-    /// neighbour. Parallel language rows stay in the same turn only when the
-    /// stored evidence attributes them to the same turn; otherwise they remain
-    /// visible as separate turns. Nothing is merged, re-ranked, or dropped.
+    /// (`MeetingRecord.timelineRows`), grouped into contiguous speaker
+    /// paragraphs by speaker identity (`speakerOrdinal`, with consecutive
+    /// unattributed rows forming their own paragraph). Every row in a paragraph
+    /// joins into one body text under one speaker header; each underlying
+    /// segment still keeps its stable citation id as a scroll anchor, its own
+    /// metadata and unclear/edit controls, and its share of the paragraph
+    /// highlight. Rows keep stored order and are never reassigned to a
+    /// neighbour; a paragraph breaks where the speaker identity changes.
+    /// Parallel language rows stay in the same paragraph only when they carry
+    /// the same speaker identity; otherwise they remain separate paragraphs.
+    /// No segment is dropped or re-ranked.
     ///
     /// This is the document's separate evidence mode: a ruled reading page,
     /// never merged into the Summary card above it.
@@ -2284,9 +2288,7 @@ struct BetaMeetingView: View {
             }
             ForEach(groups) { group in
                 turnHeaderRow(group, in: meeting)
-                ForEach(group.rows) { row in
-                    transcriptRow(row, in: meeting)
-                }
+                transcriptParagraph(group, in: meeting)
             }
         } header: {
             sectionHeader("Transcript", anchor: .transcript)
@@ -2295,17 +2297,21 @@ struct BetaMeetingView: View {
         }
     }
 
-    /// Partitions the existing timeline into contiguous turns. Each row appears
-    /// in exactly one group, in timeline order, so parallel language rows are
-    /// never dropped or duplicated. A turn's time range is shown only from real
-    /// recorded ends: if any timed row in the turn lacks an end, only the start
-    /// is shown (never an end borrowed from the next line).
+    /// Partitions the existing timeline into contiguous speaker paragraphs.
+    /// Each row appears in exactly one group, in timeline order, so parallel
+    /// language rows are never dropped or duplicated. Adjacent rows merge when
+    /// their `speakerOrdinal` is equal — including a run of `nil` (unattributed)
+    /// rows — and a change of speaker identity starts a new paragraph, so a
+    /// speaker whose stored turns were split by a diarization gap still reads as
+    /// one paragraph. A group's time range is shown only from real recorded
+    /// ends: if any timed row in the group lacks an end, only the start is
+    /// shown (never an end borrowed from the next line).
     private func turnGroups(from rows: [TranscriptTimelineRow]) -> [TranscriptTurnGroup] {
         guard !rows.isEmpty else { return [] }
         var chunks: [[TranscriptTimelineRow]] = []
         for row in rows {
             if let last = chunks.last,
-               last.first?.segment.speakerTurnID == row.segment.speakerTurnID {
+               last.first?.segment.speakerOrdinal == row.segment.speakerOrdinal {
                 chunks[chunks.count - 1].append(row)
             } else {
                 chunks.append([row])
@@ -2388,29 +2394,22 @@ struct BetaMeetingView: View {
         return startText
     }
 
-    /// One transcript line. The row id is the segment's stable citation
-    /// anchor. Stamp, language, badges and attribution sit in the adaptive
-    /// metadata line; the words keep the reading column. Metadata and actions
-    /// are above the words, never stolen from them. A line without a stamp
-    /// shows no time at all instead of borrowing one.
-    private func transcriptRow(_ row: TranscriptTimelineRow, in meeting: MeetingRecord) -> some View {
-        let segment = row.segment
-        let isCited = segment.id == highlightedSegmentID
-        let isSearchMatch = segment.id == searchHighlightedSegmentID
-        let isUnclear = meeting.isSegmentUnclear(segment.id)
+    /// One speaker paragraph. Every consecutive row attributed to the same
+    /// speaker identity renders as one joined body text under the group header,
+    /// so a speaker whose stored turns were split by a diarization gap still
+    /// reads continuously. Highlighting any segment tints the whole paragraph
+    /// row and shows the citation margin mark. Each underlying segment keeps its
+    /// own zero-size scroll anchor and slim metadata/action row below the words
+    /// (no repeated body text), so citation jumps, search jumps, unclear
+    /// toggles and correction editing stay keyed by the stable segment id.
+    private func transcriptParagraph(_ group: TranscriptTurnGroup, in meeting: MeetingRecord) -> some View {
+        let isCited = group.rows.contains { $0.segment.id == highlightedSegmentID }
+        let isSearchMatch = group.rows.contains { $0.segment.id == searchHighlightedSegmentID }
         return VStack(alignment: .leading, spacing: 6) {
-            if row.startsGroup, row.isOverlapping {
-                let locales = row.groupLocales.map(Self.shortLocale)
-                Label(
-                    "\(locales.joined(separator: " + ")) · same moment, \(locales.count) passes",
-                    systemImage: "rectangle.stack"
-                )
-                .font(.caption2.weight(.semibold))
-                .foregroundStyle(PopiStyle.secondaryInk)
-                .accessibilityElement(children: .ignore)
-                .accessibilityLabel(
-                    "Recognized in \(locales.joined(separator: " and ")) for the same moment. One conversation, not two speakers."
-                )
+            ForEach(group.rows) { row in
+                if row.startsGroup, row.isOverlapping {
+                    overlapCaption(for: row)
+                }
             }
             HStack(alignment: .top, spacing: 10) {
                 if isCited {
@@ -2418,20 +2417,17 @@ struct BetaMeetingView: View {
                         .padding(.top, 4)
                 }
                 VStack(alignment: .leading, spacing: 4) {
-                    metadataRow(for: row, in: meeting, isUnclear: isUnclear)
-                    Text(segment.text)
+                    Text(group.paragraphText)
                         .font(.callout)
                         .foregroundStyle(PopiStyle.ink)
                         .textSelection(.enabled)
-                        .padding(.leading, wordLeadingInset(for: segment))
-                    if usesStackedTranscriptMetadata {
-                        actionRow(for: segment, in: meeting)
+                    ForEach(group.rows) { row in
+                        segmentControlRow(row, in: meeting)
                     }
                 }
             }
         }
         .padding(.vertical, 4)
-        .id(segment.id)
         .listRowInsets(EdgeInsets(top: 0, leading: 20, bottom: 0, trailing: 20))
         .listRowSeparator(.hidden)
         .listRowBackground(
@@ -2441,6 +2437,40 @@ struct BetaMeetingView: View {
         )
         .accessibilityElement(children: .contain)
         .accessibilityValue(accessibilityValue(isCited: isCited, isSearchMatch: isSearchMatch))
+    }
+
+    private func overlapCaption(for row: TranscriptTimelineRow) -> some View {
+        let locales = row.groupLocales.map(Self.shortLocale)
+        return Label(
+            "\(locales.joined(separator: " + ")) · same moment, \(locales.count) passes",
+            systemImage: "rectangle.stack"
+        )
+        .font(.caption2.weight(.semibold))
+        .foregroundStyle(PopiStyle.secondaryInk)
+        .accessibilityElement(children: .ignore)
+        .accessibilityLabel(
+            "Recognized in \(locales.joined(separator: " and ")) for the same moment. One conversation, not two speakers."
+        )
+    }
+
+    /// A segment's compact row under its paragraph: the zero-size anchor that
+    /// keeps the segment id scrollable, then its metadata and unclear/edit
+    /// controls. The body words are rendered once by the paragraph above; a
+    /// segment without a stamp shows no time instead of borrowing one.
+    private func segmentControlRow(_ row: TranscriptTimelineRow, in meeting: MeetingRecord) -> some View {
+        let segment = row.segment
+        let isUnclear = meeting.isSegmentUnclear(segment.id)
+        return VStack(alignment: .leading, spacing: 0) {
+            Color.clear
+                .frame(height: 0)
+                .id(segment.id)
+                .accessibilityHidden(true)
+            metadataRow(for: row, in: meeting, isUnclear: isUnclear)
+            if usesStackedTranscriptMetadata {
+                actionRow(for: segment, in: meeting)
+            }
+        }
+        .accessibilityElement(children: .contain)
     }
 
     private func accessibilityValue(isCited: Bool, isSearchMatch: Bool) -> String {
@@ -2566,14 +2596,6 @@ struct BetaMeetingView: View {
         dynamicTypeSize >= .accessibility1
     }
 
-    /// Keeps the words aligned under the language metadata, with the stamp in
-    /// a narrow margin that scales with Dynamic Type. A line without a stamp
-    /// keeps the full width instead of borrowing a time it does not have.
-    private func wordLeadingInset(for segment: TranscriptSegment) -> CGFloat {
-        guard !usesStackedTranscriptMetadata, segment.displayStamp != nil else { return 0 }
-        return transcriptStampInset + 8
-    }
-
     /// The speaker chip is the naming affordance: it shows the confirmed
     /// name, "Me", or the anonymous label, and opens rename / mark-me / reset.
     /// Renaming is keyed by ordinal, so it survives text corrections.
@@ -2657,15 +2679,19 @@ private extension View {
     }
 }
 
-/// A contiguous run of timeline rows sharing one stored speaker turn (or one
-/// run with no attribution at all). Built only by partitioning
-/// `MeetingRecord.timelineRows` in order, so every row stays present exactly
-/// once and each keeps its stable citation id.
+/// A contiguous run of timeline rows spoken by the same speaker identity: the
+/// same non-nil `speakerOrdinal`, or one uninterrupted run of `nil`
+/// (unattributed) rows. Consecutive stored turns by the same speaker merge into
+/// this one group so they render as a single paragraph. Built only by
+/// partitioning `MeetingRecord.timelineRows` in order, so every row stays
+/// present exactly once and each keeps its stable citation id.
 private struct TranscriptTurnGroup: Identifiable {
     let id: String
-    /// `SpeakerTurn.id` when this run has durable speaker evidence; nil means
-    /// unattributed. Never derived from language or text.
+    /// `SpeakerTurn.id` of the group's first row when it has durable speaker
+    /// evidence; nil means unattributed. Never derived from language or text.
     let speakerTurnID: String?
+    /// The speaker identity this whole group shares; nil is its own key for an
+    /// unattributed run. Never derived from language or text.
     let speakerOrdinal: Int?
     let rows: [TranscriptTimelineRow]
     /// Earliest recorded start and latest recorded end in this run; both come
@@ -2675,6 +2701,12 @@ private struct TranscriptTurnGroup: Identifiable {
     /// True only when every timed row in the run carried a real end, so the
     /// header may show a start–end range instead of a start alone.
     let everyTimedRowHasEnd: Bool
+
+    /// The group's body words as one paragraph: the underlying segment texts
+    /// joined by a single space, in stored timeline order.
+    var paragraphText: String {
+        rows.map(\.segment.text).joined(separator: " ")
+    }
 }
 
 /// One derived read-side projection of a single meeting: the timeline rows and

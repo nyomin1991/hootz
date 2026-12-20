@@ -1154,6 +1154,56 @@ actor DownstreamLedger {
         (try? eventsQuery(sourceID: sourceID)) ?? []
     }
 
+    /// Verified observations with their exact transcript text and provenance,
+    /// in source order, for the writeback layer. Empty on any read failure.
+    func observations(sourceID: String) -> [DownstreamStoredObservation] {
+        (try? observationsQuery(sourceID: sourceID)) ?? []
+    }
+
+    private func observationsQuery(sourceID: String) throws -> [DownstreamStoredObservation] {
+        var statement: OpaquePointer?
+        let sql = """
+            SELECT o.k, o.kind, t.n, o.segment_id, o.speaker_ordinal, t.words
+            FROM obs o
+            JOIN job j ON j.id = o.j
+            JOIN turn t ON t.r = j.r AND t.n = o.n
+            WHERE j.r = ? AND j.state IN ('done', 'empty')
+            ORDER BY t.t ASC, t.n ASC, o.rowid ASC;
+            """
+        guard sqlite3_prepare_v2(database, sql, -1, &statement, nil) == SQLITE_OK, let statement else {
+            throw DownstreamLedgerError(
+                message: "The downstream observations could not be prepared: \(Self.errorMessage(database))"
+            )
+        }
+        defer { sqlite3_finalize(statement) }
+        guard Self.bindText(statement, 1, sourceID) else {
+            throw DownstreamLedgerError(
+                message: "The downstream observations query could not be bound: \(Self.errorMessage(database))"
+            )
+        }
+        var rows: [DownstreamStoredObservation] = []
+        var result = sqlite3_step(statement)
+        while result == SQLITE_ROW {
+            if let kind = DownstreamChangeKind(rawValue: Self.textColumn(statement, 1)) {
+                rows.append(DownstreamStoredObservation(
+                    trackKey: Self.textColumn(statement, 0),
+                    kind: kind,
+                    index: Int(sqlite3_column_int64(statement, 2)),
+                    segmentID: Self.textColumn(statement, 3),
+                    speakerOrdinal: Self.optionalIntColumn(statement, 4),
+                    text: Self.textColumn(statement, 5)
+                ))
+            }
+            result = sqlite3_step(statement)
+        }
+        guard result == SQLITE_DONE else {
+            throw DownstreamLedgerError(
+                message: "The downstream observations could not be read: \(Self.errorMessage(database))"
+            )
+        }
+        return rows
+    }
+
     private func eventsQuery(sourceID: String) throws -> [(trackKey: String, kind: DownstreamChangeKind)] {
         var statement: OpaquePointer?
         let sql = """

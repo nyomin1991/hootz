@@ -32,14 +32,21 @@ actor DownstreamService {
     /// keeps ingestion deterministic and under the 4K data ceiling.
     static let ingestWidth = 20
 
-    /// Runtime gate. Off by default; a Settings toggle flips it in a later
-    /// build. Deliberately separate from `#if PERSONAL_BETA` so Android-style
-    /// compile gates and a user-facing switch do not get confused.
+    /// Runtime gate, ON by default (the evidence-first pipeline is the shipped
+    /// behaviour). A Settings toggle can still switch it off. Deliberately
+    /// separate from `#if PERSONAL_BETA` so compile gates and the user-facing
+    /// switch do not get confused. Never written = on.
     private static let enabledKey = "hootz.downstream.orchestration.enabled.v1"
     static var isEnabled: Bool {
-        get { UserDefaults.standard.bool(forKey: enabledKey) }
+        get { UserDefaults.standard.object(forKey: enabledKey) as? Bool ?? true }
         set { UserDefaults.standard.set(newValue, forKey: enabledKey) }
     }
+
+    /// Registered by SpeechProbe at startup: invoked with a source id whenever
+    /// that source's published evidence changed. The receiver re-checks
+    /// coverage and persists reconciled occurrences once the change scan is
+    /// complete. Read at fire time, so it reflects the current registration.
+    static var onEvidenceReady: (@Sendable (String) -> Void)?
 
     // MARK: State
 
@@ -125,7 +132,9 @@ actor DownstreamService {
             onMetric: { metric in
                 Task { try? await ledger.writeMetric(metric) }
             },
-            onSourceChanged: { _ in }
+            onSourceChanged: { sourceID in
+                Self.onEvidenceReady?(sourceID)
+            }
         )
         self.database = ledger
         self.coordinator = coordinator
@@ -219,5 +228,14 @@ actor DownstreamService {
     func search(_ phrase: String) async -> [DownstreamSegmentRef] {
         guard DownstreamService.isEnabled else { return [] }
         return await database?.search(phrase) ?? []
+    }
+
+    func occurrences(sourceID: String) async -> [DownstreamWriteback.Occurrence] {
+        guard DownstreamService.isEnabled, let database else { return [] }
+        return DownstreamWriteback.occurrences(await database.observations(sourceID: sourceID))
+    }
+
+    func summaryLines(sourceID: String) async -> String {
+        DownstreamWriteback.summaryLines(await occurrences(sourceID: sourceID))
     }
 }
