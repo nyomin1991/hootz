@@ -131,6 +131,20 @@ jobs:
             -o "$RUNNER_TEMP/hootz-check-downstream-action-mapping"
           "$RUNNER_TEMP/hootz-check-downstream-action-mapping"
 
+          xcrun swiftc -parse-as-library prototype/DownstreamModels.swift \
+            prototype/DownstreamKnowledgeGraph.swift \
+            prototype/check-downstream-knowledge-graph.swift \
+            -o "$RUNNER_TEMP/hootz-check-downstream-knowledge-graph"
+          "$RUNNER_TEMP/hootz-check-downstream-knowledge-graph"
+
+          xcrun swiftc -parse-as-library prototype/MeetingHistoryView.swift \
+            prototype/MemoryModels.swift prototype/MeetingMemories.swift \
+            prototype/MemorySearch.swift prototype/SearchDate.swift \
+            prototype/ChatHistory.swift prototype/ExtractiveSummarizer.swift \
+            prototype/DownstreamModels.swift \
+            prototype/check-downstream-ask.swift -o "$RUNNER_TEMP/hootz-check-downstream-ask"
+          "$RUNNER_TEMP/hootz-check-downstream-ask"
+
       - name: Build unsigned IPA (full post-build verification runs inside the script)
         run: bash prototype/build-polyglot-ipa.sh "$RUNNER_TEMP/artifacts" "$BUILD_NUMBER"
 

@@ -56,7 +56,7 @@ import Foundation
 // (no app target, no network, and no model call is made; MeetingHistoryView.swift
 // is compiled only for its shared record types, including its SwiftUI imports):
 //   xcrun swiftc -parse-as-library prototype/MeetingHistoryView.swift \
-//     prototype/MemoryModels.swift prototype/MemorySearch.swift \
+//     prototype/MemoryModels.swift prototype/DownstreamModels.swift prototype/MemorySearch.swift \
 //     prototype/SearchDate.swift prototype/MeetingMemories.swift \
 //     prototype/MeetingSummary.swift prototype/ExtractiveSummarizer.swift \
 //     prototype/CommitmentSpotter.swift prototype/LexicalEmbedder.swift \

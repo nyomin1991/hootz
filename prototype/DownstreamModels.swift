@@ -195,6 +195,7 @@ struct DownstreamStoredObservation: Equatable, Sendable {
     let segmentID: String
     let speakerOrdinal: Int?
     let text: String
+    let priorIndex: Int? = nil
 }
 
 // MARK: - Job model

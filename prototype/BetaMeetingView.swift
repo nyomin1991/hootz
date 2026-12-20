@@ -111,6 +111,13 @@ struct BetaMeetingView: View {
     // transcript. Rows, citation lookups and stale checks read this instead of
     // rebuilding `MeetingRecord.segments` / `timelineRows` per row or tap.
     @State private var lookupCache = MeetingReadLookupCache()
+    // Playback status mirrored from `TranscriptPlayback.isPlaying` so the
+    // transcript header can show a small "Playing…" indicator and Stop action
+    // that also clears when the audio finishes on its own.
+    @State private var playbackIsActive = false
+    // Reconciled downstream occurrences cited to this meeting, shown as a
+    // compact "Decisions & changes" readout in the Summary area when present.
+    @State private var downstreamOccurrences: [DownstreamOccurrence] = []
 
     /// DEBUG-only profiling hook: `--hootz-profile-skip-meeting-analysis`
     /// skips the automatic event-suggestion `.task` refresh so a profile
@@ -201,6 +208,18 @@ struct BetaMeetingView: View {
                 // clobbers it.
                 .task {
                     loadPersistedSummaryDiagnostic()
+                }
+                // Keep the transcript header's playback indicator in step
+                // with the shared playback controller, including when audio
+                // finishes naturally.
+                .task {
+                    await observePlaybackState()
+                }
+                // Load this meeting's downstream occurrences for the Summary
+                // readout; reload when the transcript revision or summarize
+                // run changes so fresh output appears without leaving the page.
+                .task(id: downstreamLoadKey(for: meeting)) {
+                    await refreshDownstreamOccurrences(for: meetingID)
                 }
                 // The inline search bar lives above the sections, but once a
                 // result jumps to the transcript it scrolls away. This compact
@@ -936,6 +955,11 @@ struct BetaMeetingView: View {
                     .foregroundStyle(PopiStyle.secondaryInk)
                     .meetingRow()
             }
+            if DownstreamService.isEnabled, !downstreamOccurrences.isEmpty {
+                downstreamReadout
+                    .hootzPanel()
+                    .meetingRow(top: 2, bottom: 2)
+            }
             if meeting.hasTranscriptText {
                 Button {
                     generateSummary()
@@ -979,6 +1003,52 @@ struct BetaMeetingView: View {
         } header: {
             sectionHeader("Summary", anchor: .passage)
         }
+    }
+
+    // MARK: - Summary evidence (downstream occurrences)
+
+    /// Compact, terse evidence readout in the Summary area: each reconciled
+    /// downstream occurrence cited to this meeting as "subject — state", with
+    /// the subject kept verbatim. The caller shows it only while enabled and
+    /// non-empty.
+    private var downstreamReadout: some View {
+        VStack(alignment: .leading, spacing: 4) {
+            Label("Decisions & changes", systemImage: "arrow.triangle.branch")
+                .font(.caption.weight(.semibold))
+                .foregroundStyle(PopiStyle.secondaryInk)
+            ForEach(downstreamOccurrences, id: \.id) { occurrence in
+                HStack(alignment: .firstTextBaseline, spacing: 6) {
+                    Text("•")
+                        .foregroundStyle(PopiStyle.jade)
+                    Text(verbatim: "\(occurrence.subject) — \(occurrence.state.rawValue)")
+                        .font(.footnote)
+                        .foregroundStyle(PopiStyle.ink)
+                        .fixedSize(horizontal: false, vertical: true)
+                }
+            }
+        }
+        .frame(maxWidth: .infinity, alignment: .leading)
+        .accessibilityElement(children: .contain)
+    }
+
+    /// Identity of the inputs that can change this meeting's occurrence list:
+    /// the meeting, its transcript revision, and whether a summarize run is in
+    /// flight (finishing one can reconcile new occurrences).
+    private func downstreamLoadKey(for meeting: MeetingRecord) -> String {
+        "\(meeting.id.uuidString)|\(meeting.transcriptRevision ?? 0)|\(summarizing)"
+    }
+
+    /// Reads the shared downstream ledger and keeps only occurrences whose
+    /// project is this meeting. Always empties when the pipeline is disabled.
+    private func refreshDownstreamOccurrences(for meetingID: UUID) async {
+        guard DownstreamService.isEnabled else {
+            if !downstreamOccurrences.isEmpty { downstreamOccurrences = [] }
+            return
+        }
+        let all = await DownstreamService.shared.occurrences()
+        guard !Task.isCancelled else { return }
+        let project = "meeting.\(meetingID.uuidString)"
+        downstreamOccurrences = all.filter { $0.project == project }
     }
 
     /// Build 37.1: a generated summary is a bullet list. When the stored
@@ -2306,12 +2376,76 @@ struct BetaMeetingView: View {
                 transcriptParagraph(group, in: meeting)
             }
         } header: {
-            sectionHeader("Transcript", anchor: .transcript)
+            transcriptSectionHeader
         } footer: {
             Text(hasRetainedAudio
                 ? "Tap a speaker paragraph's header to play its audio. Tap a speaker label to name it. Overlapping language passes belong to the same conversation."
                 : "Tap a speaker label to name it. Overlapping language passes belong to the same conversation.")
         }
+    }
+
+    // MARK: - Playback status
+
+    /// The Transcript header with a compact "Playing…" capsule and Stop action
+    /// while retained audio is playing; otherwise just the quiet section label.
+    private var transcriptSectionHeader: some View {
+        HStack(spacing: 8) {
+            sectionHeader("Transcript", anchor: .transcript)
+            if playbackIsActive {
+                Spacer(minLength: 8)
+                playbackStatusControl
+            }
+        }
+    }
+
+    /// Small indigo capsule in the Transcript header: a waveform glyph,
+    /// "Playing…", and a Stop button that calls the shared controller.
+    private var playbackStatusControl: some View {
+        HStack(spacing: 2) {
+            Image(systemName: "waveform")
+                .font(.caption2.weight(.semibold))
+                .foregroundStyle(PopiStyle.jade)
+                .accessibilityHidden(true)
+            Text("Playing…")
+                .font(.caption.weight(.semibold))
+                .foregroundStyle(PopiStyle.jade)
+                .lineLimit(1)
+            Button {
+                stopPlayback()
+            } label: {
+                Label("Stop", systemImage: "stop.circle")
+                    .font(.caption.weight(.semibold))
+                    .foregroundStyle(PopiStyle.jade)
+                    .padding(.leading, 6)
+                    .padding(.trailing, 4)
+                    .frame(minHeight: 44)
+                    .contentShape(Rectangle())
+            }
+            .buttonStyle(.borderless)
+            .accessibilityLabel("Stop playback")
+            .accessibilityHint("Stops the audio playing from this meeting")
+        }
+        .padding(.leading, 10)
+        .background(PopiStyle.accentWash, in: Capsule())
+        .accessibilityElement(children: .contain)
+    }
+
+    /// Mirrors `TranscriptPlayback.isPlaying` into view state so the header
+    /// indicator appears while audio plays and clears when playback ends or is
+    /// stopped. Polls gently; the controller has no observation hook.
+    private func observePlaybackState() async {
+        while !Task.isCancelled {
+            let playing = TranscriptPlayback.isPlaying
+            if playing != playbackIsActive {
+                playbackIsActive = playing
+            }
+            try? await Task.sleep(for: .milliseconds(300))
+        }
+    }
+
+    private func stopPlayback() {
+        TranscriptPlayback.stop()
+        playbackIsActive = false
     }
 
     /// Partitions the existing timeline into contiguous speaker paragraphs.

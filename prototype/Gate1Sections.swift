@@ -7361,6 +7361,7 @@ final class SpeechProbe {
               let meetingID = UUID(uuidString: String(sourceID.dropFirst("meeting.".count))) else { return }
         let coverage = await DownstreamService.shared.coverage(sourceID: sourceID)
         guard coverage.total > 0, coverage.done >= coverage.total else { return }
+        await DownstreamService.shared.reconcile(sourceID: sourceID)
         let occurrences = await DownstreamService.shared.occurrences(sourceID: sourceID)
         guard !occurrences.isEmpty else { return }
         guard let meeting = store.meetings.first(where: { $0.id == meetingID }) else { return }

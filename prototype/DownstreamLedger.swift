@@ -1163,7 +1163,7 @@ actor DownstreamLedger {
     private func observationsQuery(sourceID: String) throws -> [DownstreamStoredObservation] {
         var statement: OpaquePointer?
         let sql = """
-            SELECT o.k, o.kind, t.n, o.segment_id, o.speaker_ordinal, t.words
+            SELECT o.k, o.kind, t.n, o.segment_id, o.speaker_ordinal, t.words, o.prior
             FROM obs o
             JOIN job j ON j.id = o.j
             JOIN turn t ON t.r = j.r AND t.n = o.n
@@ -1191,7 +1191,8 @@ actor DownstreamLedger {
                     index: Int(sqlite3_column_int64(statement, 2)),
                     segmentID: Self.textColumn(statement, 3),
                     speakerOrdinal: Self.optionalIntColumn(statement, 4),
-                    text: Self.textColumn(statement, 5)
+                    text: Self.textColumn(statement, 5),
+                    priorIndex: Self.optionalIntColumn(statement, 6)
                 ))
             }
             result = sqlite3_step(statement)
@@ -1199,6 +1200,127 @@ actor DownstreamLedger {
         guard result == SQLITE_DONE else {
             throw DownstreamLedgerError(
                 message: "The downstream observations could not be read: \(Self.errorMessage(database))"
+            )
+        }
+        return rows
+    }
+
+    // MARK: Occurrences and relations (deterministic reconciliation)
+
+    /// Upserts one reconciled occurrence. Identity is the deterministic id the
+    /// reconciler derives from the occurrence key, so re-running a scan updates
+    /// the same row instead of duplicating it.
+    func upsertOccurrence(_ occurrence: DownstreamOccurrence) throws {
+        try execute(
+            """
+            INSERT INTO occurrence (id, project, subject, state, confirmed_owner)
+            VALUES (?, ?, ?, ?, ?)
+            ON CONFLICT(id) DO UPDATE SET
+                project = excluded.project, subject = excluded.subject,
+                state = excluded.state, confirmed_owner = excluded.confirmed_owner;
+            """,
+            failure: "The downstream occurrence could not be stored"
+        ) { statement in
+            Self.bindText(statement, 1, occurrence.id.uuidString)
+                && Self.bindOptionalText(statement, 2, occurrence.project)
+                && Self.bindText(statement, 3, occurrence.subject)
+                && Self.bindText(statement, 4, occurrence.state.rawValue)
+                && Self.bindOptionalText(statement, 5, occurrence.confirmedOwner)
+        }
+    }
+
+    /// Upserts one supported relation edge between two occurrences. Support is
+    /// serialized as JSON text under the (from, to, kind) key.
+    func linkRelation(_ relation: DownstreamRelation) throws {
+        let supportJSON = (try? JSONEncoder().encode(relation.support))
+            .flatMap { String(data: $0, encoding: .utf8) } ?? "[]"
+        try execute(
+            """
+            INSERT INTO relation (from_id, to_id, kind, support, confirmed)
+            VALUES (?, ?, ?, ?, ?)
+            ON CONFLICT(from_id, to_id, kind) DO UPDATE SET
+                support = excluded.support, confirmed = excluded.confirmed;
+            """,
+            failure: "The downstream relation could not be stored"
+        ) { statement in
+            Self.bindText(statement, 1, relation.from.uuidString)
+                && Self.bindText(statement, 2, relation.to.uuidString)
+                && Self.bindText(statement, 3, relation.kind.rawValue)
+                && Self.bindText(statement, 4, supportJSON)
+                && Self.bindInt(statement, 5, relation.confirmed ? 1 : 0)
+        }
+    }
+
+    /// Every reconciled occurrence across all sources, for Ask and the mind map.
+    func occurrences() -> [DownstreamOccurrence] {
+        (try? occurrencesQuery()) ?? []
+    }
+
+    private func occurrencesQuery() throws -> [DownstreamOccurrence] {
+        var statement: OpaquePointer?
+        let sql = "SELECT id, project, subject, state, confirmed_owner FROM occurrence ORDER BY subject, id;"
+        guard sqlite3_prepare_v2(database, sql, -1, &statement, nil) == SQLITE_OK, let statement else {
+            throw DownstreamLedgerError(
+                message: "The downstream occurrences could not be prepared: \(Self.errorMessage(database))"
+            )
+        }
+        defer { sqlite3_finalize(statement) }
+        var rows: [DownstreamOccurrence] = []
+        var result = sqlite3_step(statement)
+        while result == SQLITE_ROW {
+            if let id = UUID(uuidString: Self.textColumn(statement, 0)),
+               let state = DownstreamOccurrenceState(rawValue: Self.textColumn(statement, 3)) {
+                rows.append(DownstreamOccurrence(
+                    id: id,
+                    project: Self.optionalTextColumn(statement, 1),
+                    subject: Self.textColumn(statement, 2),
+                    state: state,
+                    confirmedOwner: Self.optionalTextColumn(statement, 4)
+                ))
+            }
+            result = sqlite3_step(statement)
+        }
+        guard result == SQLITE_DONE else {
+            throw DownstreamLedgerError(
+                message: "The downstream occurrences could not be read: \(Self.errorMessage(database))"
+            )
+        }
+        return rows
+    }
+
+    /// Every relation edge, for the mind map.
+    func relations() -> [DownstreamRelation] {
+        (try? relationsQuery()) ?? []
+    }
+
+    private func relationsQuery() throws -> [DownstreamRelation] {
+        var statement: OpaquePointer?
+        let sql = "SELECT from_id, to_id, kind, support, confirmed FROM relation ORDER BY from_id, to_id, kind;"
+        guard sqlite3_prepare_v2(database, sql, -1, &statement, nil) == SQLITE_OK, let statement else {
+            throw DownstreamLedgerError(
+                message: "The downstream relations could not be prepared: \(Self.errorMessage(database))"
+            )
+        }
+        defer { sqlite3_finalize(statement) }
+        var rows: [DownstreamRelation] = []
+        var result = sqlite3_step(statement)
+        while result == SQLITE_ROW {
+            if let from = UUID(uuidString: Self.textColumn(statement, 0)),
+               let to = UUID(uuidString: Self.textColumn(statement, 1)),
+               let kind = DownstreamRelationKind(rawValue: Self.textColumn(statement, 2)) {
+                let support: [DownstreamSupport] = (try? JSONDecoder().decode(
+                    [DownstreamSupport].self, from: Data(Self.textColumn(statement, 3).utf8)
+                )) ?? []
+                rows.append(DownstreamRelation(
+                    from: from, to: to, kind: kind, support: support,
+                    confirmed: Int(sqlite3_column_int64(statement, 4)) != 0
+                ))
+            }
+            result = sqlite3_step(statement)
+        }
+        guard result == SQLITE_DONE else {
+            throw DownstreamLedgerError(
+                message: "The downstream relations could not be read: \(Self.errorMessage(database))"
             )
         }
         return rows

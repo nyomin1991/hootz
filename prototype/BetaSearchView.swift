@@ -1484,10 +1484,18 @@ struct BetaSearchView: View {
                 ))
                 return
             }
+            let downstreamOccurrences = await DownstreamService.shared.occurrences()
+            let downstreamRelations = await DownstreamService.shared.relations()
+            let downstream = MemorySearch.appendDownstreamEvidence(
+                to: outcome.evidence,
+                occurrences: downstreamOccurrences,
+                relations: downstreamRelations,
+                question: question
+            )
             beginAnswering(
                 question: question,
                 token: token,
-                evidence: outcome.evidence,
+                evidence: downstream.evidence,
                 scope: scope,
                 intendedSessionID: intendedSessionID,
                 priorContext: priorContext,

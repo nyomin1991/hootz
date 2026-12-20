@@ -108,6 +108,10 @@ struct HootzRootView: View {
     #if HOOTZ_KNOWLEDGE_MAP
     @State private var mapError = ""
     @State private var showingMapError = false
+    /// Reconciled downstream occurrences/relations, projected read-only into
+    /// the Knowledge Map's "Decisions & Tasks" layer.
+    @State private var mapDownstreamNodes: [DownstreamGraphNode] = []
+    @State private var mapDownstreamEdges: [DownstreamGraphEdge] = []
     #endif
 
     /// Result of simulator launch-argument handling, surfaced in Settings.
@@ -341,6 +345,7 @@ struct HootzRootView: View {
 
                     HootzRecordDock(probe: probe)
                     todayQueue
+                    HootzTodayScanSection(probe: probe)
                     if let readiness = probe.speechReadiness, !readiness.isSelectedReady {
                         Button {
                             morePath = []
@@ -1040,17 +1045,35 @@ struct HootzRootView: View {
             notes: probe.notes,
             libraryRevision: probe.searchLibraryRevision,
             dismissedSuggestionKeys: probe.dismissedSuggestedRelationshipKeys,
+            downstreamNodes: mapDownstreamNodes,
+            downstreamEdges: mapDownstreamEdges,
             onOpenMeeting: { push(.mapMeeting($0)) },
             onOpenNote: { push(.mapNote($0)) },
             onConfirmSuggestion: { updateSuggestedRelationship($0, confirm: true) },
             onDismissSuggestion: { updateSuggestedRelationship($0, confirm: false) }
         )
         .navigationTitle("Map")
+        .task { await loadMapDownstream() }
         .alert("Could not update the Map", isPresented: $showingMapError) {
             Button("OK", role: .cancel) {}
         } message: {
             Text(mapError)
         }
+    }
+
+    /// Read-only projection of the reconciled downstream layer for the map.
+    /// Fetching and building never writes to the ledger; the map only renders
+    /// the resulting nodes/edges.
+    @MainActor
+    private func loadMapDownstream() async {
+        let occurrences = await DownstreamService.shared.occurrences()
+        let relations = await DownstreamService.shared.relations()
+        let built = DownstreamKnowledgeGraph.build(
+            occurrences: occurrences,
+            relations: relations
+        )
+        mapDownstreamNodes = built.nodes
+        mapDownstreamEdges = built.edges
     }
 
     /// Only an explicit Confirm or Dismiss button reaches this method. A
@@ -2434,6 +2457,175 @@ private struct HootzQueueStatusRow: View {
         )
         .accessibilityHint("Opens transcription details")
         .accessibilityAddTraits(.isButton)
+    }
+}
+
+// MARK: - Evidence-first scan status (Today)
+
+/// Counts-only view model for the Today "Evidence-first scan" section. One
+/// entry per today meeting whose downstream source has indexed segments; no
+/// job ids and no transcript text ever cross this seam.
+@MainActor
+private enum HootzScanStatus {
+    struct Entry: Identifiable, Equatable {
+        let id: UUID
+        let title: String
+        let coverage: DownstreamCoverage
+
+        /// e.g. "12/20 covered · 8 pending", or "20/20 covered".
+        var progressText: String {
+            HootzScanStatus.progressText(coverage)
+        }
+
+        var fraction: Double {
+            guard coverage.total > 0 else { return 0 }
+            let done = min(max(coverage.done, 0), coverage.total)
+            return Double(done) / Double(coverage.total)
+        }
+    }
+
+    static func sourceID(for meeting: MeetingRecord) -> String {
+        "meeting.\(meeting.id.uuidString)"
+    }
+
+    /// Same breakdown as `DownstreamCoordinator.backlog(from:)`: pending is
+    /// the uncovered weight; blocked/review are the ledger's per-state counts.
+    static func progressText(_ coverage: DownstreamCoverage) -> String {
+        let total = max(0, coverage.total)
+        let done = min(max(coverage.done, 0), total)
+        let pending = max(0, total - coverage.done)
+        var parts = ["\(done)/\(total) covered"]
+        if pending > 0 { parts.append("\(pending) pending") }
+        if coverage.blocked > 0 { parts.append("\(coverage.blocked) blocked") }
+        if coverage.review > 0 { parts.append("\(coverage.review) review") }
+        return parts.joined(separator: " · ")
+    }
+}
+
+/// Read-only per-meeting progress for today's downstream scans. Hidden when
+/// the runtime gate is off or no today meeting has a source with total > 0.
+///
+/// Read-only on purpose: `DownstreamService` exposes no single-source
+/// "drain now" call. `adopt(_:)` stops at the ledger's stale-generation guard
+/// for an unchanged transcript, so re-adoption cannot nudge an existing
+/// backlog; a `processNow(sourceID:)` façade method delegating to
+/// `DownstreamCoordinator.runBacklogged(from:)` is the missing call needed
+/// before this row can offer a Process now action.
+@MainActor
+private struct HootzTodayScanSection: View {
+    let probe: SpeechProbe
+
+    @Environment(\.calendar) private var displayCalendar
+    @Environment(\.timeZone) private var timeZone
+    @State private var entries: [HootzScanStatus.Entry] = []
+
+    private struct RefreshKey: Equatable {
+        struct Source: Equatable {
+            let id: UUID
+            let title: String
+            let revision: Int
+        }
+
+        let sources: [Source]
+    }
+
+    private var calendar: Calendar {
+        var calendar = displayCalendar
+        calendar.timeZone = timeZone
+        return calendar
+    }
+
+    private var refreshKey: RefreshKey {
+        let calendar = self.calendar
+        let now = Date()
+        let sources = probe.meetings.compactMap { meeting -> RefreshKey.Source? in
+            guard calendar.isDate(meeting.createdAt, inSameDayAs: now) else { return nil }
+            return RefreshKey.Source(
+                id: meeting.id,
+                title: meeting.title,
+                revision: meeting.transcriptRevision ?? 0
+            )
+        }
+        return RefreshKey(sources: sources)
+    }
+
+    var body: some View {
+        Group {
+            if DownstreamService.isEnabled, !entries.isEmpty {
+                VStack(alignment: .leading, spacing: 10) {
+                    Label("Evidence-first scan", systemImage: "doc.text.magnifyingglass")
+                        .font(.caption.weight(.semibold))
+                        .foregroundStyle(PopiStyle.accent)
+                        .accessibilityAddTraits(.isHeader)
+                    VStack(alignment: .leading, spacing: 12) {
+                        ForEach(entries) { entry in
+                            HootzScanProgressRow(entry: entry)
+                        }
+                    }
+                    .frame(maxWidth: .infinity, alignment: .leading)
+                    .hootzPanel()
+                }
+            }
+        }
+        .task(id: refreshKey) {
+            await refresh()
+            // The coordinator drains off the probe's observable state, so
+            // coverage changes without a probe update; poll while visible.
+            while !Task.isCancelled {
+                try? await Task.sleep(for: .seconds(30))
+                guard !Task.isCancelled else { return }
+                await refresh()
+            }
+        }
+        .onReceive(
+            NotificationCenter.default.publisher(for: UIApplication.didBecomeActiveNotification)
+        ) { _ in
+            Task { await refresh() }
+        }
+    }
+
+    private func refresh() async {
+        guard DownstreamService.isEnabled else {
+            if !entries.isEmpty { entries = [] }
+            return
+        }
+        let calendar = self.calendar
+        let now = Date()
+        var loaded: [HootzScanStatus.Entry] = []
+        for meeting in probe.meetings
+        where calendar.isDate(meeting.createdAt, inSameDayAs: now) {
+            let sourceID = HootzScanStatus.sourceID(for: meeting)
+            let coverage = await DownstreamService.shared.coverage(sourceID: sourceID)
+            guard coverage.total > 0 else { continue }
+            loaded.append(
+                HootzScanStatus.Entry(id: meeting.id, title: meeting.title, coverage: coverage)
+            )
+        }
+        guard !Task.isCancelled else { return }
+        entries = loaded
+    }
+}
+
+/// One terse progress row: meeting title, counts-only progress text, and a
+/// thin jade progress bar. Never shows a job id or transcript text.
+private struct HootzScanProgressRow: View {
+    let entry: HootzScanStatus.Entry
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 4) {
+            Text(entry.title)
+                .font(.subheadline.weight(.semibold))
+                .foregroundStyle(PopiStyle.ink)
+                .lineLimit(1)
+            Text(entry.progressText)
+                .font(.caption.monospacedDigit())
+                .foregroundStyle(PopiStyle.secondaryInk)
+            ProgressView(value: entry.fraction)
+                .tint(PopiStyle.jade)
+                .accessibilityHidden(true)
+        }
+        .accessibilityElement(children: .ignore)
+        .accessibilityLabel("\(entry.title). Evidence-first scan \(entry.progressText)")
     }
 }
 

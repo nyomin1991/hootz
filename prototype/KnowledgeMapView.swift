@@ -726,6 +726,14 @@ struct KnowledgeMapView: View {
     /// Pair keys the parent already persisted as dismissed. The engine filters
     /// them on every recompute so a dismissed suggestion never returns.
     let dismissedSuggestionKeys: Set<String>
+    /// Optional downstream layer: reconciled occurrences and their supported
+    /// relations, already projected by `DownstreamKnowledgeGraph`. Empty by
+    /// default, so the existing meeting/note map is unchanged when the parent
+    /// passes nothing. Projected read-only in the accessible List as
+    /// "Decisions & Tasks" (grouped by state) plus cited relations; the
+    /// canvas stays bound to stored meeting/note record links.
+    let downstreamNodes: [DownstreamGraphNode]
+    let downstreamEdges: [DownstreamGraphEdge]
 
     /// Parent-supplied open handlers, typed by record kind. Defaults are
     /// no-ops so the component also runs standalone; the Graph tab supplies
@@ -760,6 +768,8 @@ struct KnowledgeMapView: View {
         notes: [NoteRecord],
         libraryRevision: UInt64,
         dismissedSuggestionKeys: Set<String> = [],
+        downstreamNodes: [DownstreamGraphNode] = [],
+        downstreamEdges: [DownstreamGraphEdge] = [],
         onOpenMeeting: @escaping (UUID) -> Void = { _ in },
         onOpenNote: @escaping (UUID) -> Void = { _ in },
         onConfirmSuggestion: @escaping (KnowledgeRelationshipSuggestion) -> Void = { _ in },
@@ -769,6 +779,8 @@ struct KnowledgeMapView: View {
         self.notes = notes
         self.libraryRevision = libraryRevision
         self.dismissedSuggestionKeys = dismissedSuggestionKeys
+        self.downstreamNodes = downstreamNodes
+        self.downstreamEdges = downstreamEdges
         self.onOpenMeeting = onOpenMeeting
         self.onOpenNote = onOpenNote
         self.onConfirmSuggestion = onConfirmSuggestion
@@ -834,7 +846,7 @@ struct KnowledgeMapView: View {
             if currentProjection == nil {
                 ProgressView("Loading map…")
                     .frame(maxWidth: .infinity, maxHeight: .infinity)
-            } else if graph.isEmpty {
+            } else if graph.isEmpty && downstreamNodes.isEmpty {
                 emptyState
             } else {
                 VStack(spacing: 10) {
@@ -880,7 +892,9 @@ struct KnowledgeMapView: View {
             }
             .pickerStyle(.segmented)
 
-            focusMenu
+            if !graph.isEmpty {
+                focusMenu
+            }
         }
     }
 
@@ -956,6 +970,8 @@ struct KnowledgeMapView: View {
                     onOpen: { open($0) },
                     onFocus: { setFocus($0) }
                 )
+            } else if !downstreamNodes.isEmpty {
+                downstreamOnlyList
             } else {
                 emptyState
             }
@@ -964,12 +980,27 @@ struct KnowledgeMapView: View {
                 graph: graph,
                 neighborhood: currentNeighborhood,
                 suggestions: suggestions,
+                downstreamNodes: downstreamNodes,
+                downstreamEdges: downstreamEdges,
                 onOpen: { open($0) },
                 onFocus: { setFocus($0) },
                 onConfirmSuggestion: onConfirmSuggestion,
                 onDismissSuggestion: onDismissSuggestion
             )
         }
+    }
+
+    /// Downstream-only fallback when there are no stored meeting/note records
+    /// to draw: the same accessible "Decisions & Tasks" catalog the List mode
+    /// shows, so the overlay never hides reachable content behind an empty
+    /// canvas.
+    private var downstreamOnlyList: some View {
+        List {
+            knowledgeDownstreamSections(nodes: downstreamNodes, edges: downstreamEdges)
+        }
+        .listStyle(.plain)
+        .scrollContentBackground(.hidden)
+        .background(PopiStyle.canvas)
     }
 
     /// One-line status under the graph: bounded neighborhood, truncation,
@@ -985,6 +1016,10 @@ struct KnowledgeMapView: View {
         if !suggestions.isEmpty {
             let count = suggestions.count
             lines.append("\(count) suggested \(count == 1 ? "link" : "links") in List.")
+        }
+        if !downstreamNodes.isEmpty {
+            let count = downstreamNodes.count
+            lines.append("\(count) decision\(count == 1 ? "" : "s") & task\(count == 1 ? "" : "s") in List.")
         }
         return lines.isEmpty ? nil : lines.joined(separator: " ")
     }
@@ -1364,6 +1399,8 @@ private struct KnowledgeMapListView: View {
     let graph: KnowledgeGraph
     let neighborhood: KnowledgeNeighborhood?
     let suggestions: [KnowledgeRelationshipSuggestion]
+    let downstreamNodes: [DownstreamGraphNode]
+    let downstreamEdges: [DownstreamGraphEdge]
     let onOpen: (KnowledgeNodeID) -> Void
     let onFocus: (KnowledgeNodeID) -> Void
     let onConfirmSuggestion: (KnowledgeRelationshipSuggestion) -> Void
@@ -1376,6 +1413,8 @@ private struct KnowledgeMapListView: View {
 
     var body: some View {
         List {
+            knowledgeDownstreamSections(nodes: downstreamNodes, edges: downstreamEdges)
+
             if !suggestions.isEmpty {
                 Section {
                     ForEach(suggestions) { suggestion in
@@ -1617,6 +1656,168 @@ private struct KnowledgeRecordRow: View {
 
     private var accessibilitySummary: String {
         "\(node.id.kindName): \(node.title). \(metaLine)"
+    }
+}
+
+// MARK: - Downstream layer (Decisions & Tasks)
+
+private struct KnowledgeDownstreamGroup: Identifiable {
+    let state: DownstreamOccurrenceState
+    let nodes: [DownstreamGraphNode]
+
+    var id: String { state.rawValue }
+}
+
+private let knowledgeDownstreamStateOrder: [DownstreamOccurrenceState] = [
+    .decided, .pending, .open, .blocked, .done, .cancelled
+]
+
+private func knowledgeDownstreamGroups(
+    _ nodes: [DownstreamGraphNode]
+) -> [KnowledgeDownstreamGroup] {
+    knowledgeDownstreamStateOrder.compactMap { state in
+        let members = nodes
+            .filter { $0.state == state }
+            .sorted { $0.id.uuidString < $1.id.uuidString }
+        return members.isEmpty ? nil : KnowledgeDownstreamGroup(state: state, nodes: members)
+    }
+}
+
+private func knowledgeDownstreamSections(
+    nodes: [DownstreamGraphNode],
+    edges: [DownstreamGraphEdge]
+) -> some View {
+    let nodesByID = Dictionary(
+        nodes.map { ($0.id, $0) },
+        uniquingKeysWith: { first, _ in first }
+    )
+    // The builder already drops dangling edges; filtering again keeps the
+    // view honest if a caller ever passes hand-built arrays.
+    let resolvedEdges = edges
+        .filter { nodesByID[$0.from] != nil && nodesByID[$0.to] != nil }
+        .sorted { $0.id < $1.id }
+    Group {
+        if !nodes.isEmpty {
+            ForEach(knowledgeDownstreamGroups(nodes)) { group in
+                Section {
+                    ForEach(group.nodes) { node in
+                        KnowledgeDownstreamNodeRow(node: node)
+                            .listRowBackground(PopiStyle.canvas)
+                    }
+                } header: {
+                    knowledgeDownstreamSectionTitle(
+                        "Decisions & Tasks · \(group.state.rawValue.capitalized) (\(group.nodes.count))"
+                    )
+                }
+            }
+            Section {
+                if resolvedEdges.isEmpty {
+                    Text("No supported relations yet.")
+                        .font(.caption)
+                        .foregroundStyle(PopiStyle.secondaryInk)
+                        .listRowBackground(PopiStyle.canvas)
+                } else {
+                    ForEach(resolvedEdges) { edge in
+                        KnowledgeDownstreamEdgeRow(edge: edge, nodesByID: nodesByID)
+                            .listRowBackground(PopiStyle.canvas)
+                    }
+                }
+            } header: {
+                knowledgeDownstreamSectionTitle("Relations (\(resolvedEdges.count))")
+            } footer: {
+                Text(
+                    "Reconciled from your recordings and grouped by state. "
+                        + "Subjects are shown verbatim; each relation names its "
+                        + "endpoints and says whether it is confirmed and how "
+                        + "many citations support it."
+                )
+            }
+        }
+    }
+}
+
+private func knowledgeDownstreamSectionTitle(_ title: String) -> some View {
+    Text(title)
+        .font(.footnote.weight(.semibold))
+        .foregroundStyle(PopiStyle.secondaryInk)
+        .textCase(nil)
+}
+
+private struct KnowledgeDownstreamNodeRow: View {
+    let node: DownstreamGraphNode
+
+    private var symbol: String {
+        switch node.state {
+        case .pending: return "circle.dotted"
+        case .open: return "circle"
+        case .blocked: return "hand.raised"
+        case .done: return "checkmark.circle"
+        case .cancelled: return "xmark.circle"
+        case .decided: return "checkmark.seal"
+        }
+    }
+
+    var body: some View {
+        HStack(spacing: 10) {
+            Image(systemName: symbol)
+                .font(.body.weight(.medium))
+                .foregroundStyle(PopiStyle.jade)
+                .frame(width: 26)
+                .accessibilityHidden(true)
+            VStack(alignment: .leading, spacing: 2) {
+                Text(node.label)
+                    .font(.subheadline.weight(.semibold))
+                    .foregroundStyle(PopiStyle.ink)
+                    .lineLimit(3)
+                    .multilineTextAlignment(.leading)
+                Text(node.state.rawValue)
+                    .font(.caption)
+                    .foregroundStyle(PopiStyle.secondaryInk)
+            }
+        }
+        .frame(maxWidth: .infinity, alignment: .leading)
+        .accessibilityElement(children: .combine)
+        .accessibilityLabel("\(node.label), \(node.state.rawValue)")
+    }
+}
+
+private struct KnowledgeDownstreamEdgeRow: View {
+    let edge: DownstreamGraphEdge
+    let nodesByID: [UUID: DownstreamGraphNode]
+
+    private var fromLabel: String {
+        nodesByID[edge.from]?.label ?? edge.from.uuidString
+    }
+
+    private var toLabel: String {
+        nodesByID[edge.to]?.label ?? edge.to.uuidString
+    }
+
+    private var citationSummary: String {
+        let citations: String
+        switch edge.supportCount {
+        case 0: citations = "no stored citations"
+        case 1: citations = "1 citation"
+        default: citations = "\(edge.supportCount) citations"
+        }
+        return citations + " · " + (edge.confirmed ? "confirmed" : "unconfirmed")
+    }
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 3) {
+            Text("\(edge.kind.rawValue) — \(fromLabel) → \(toLabel)")
+                .font(.subheadline)
+                .foregroundStyle(PopiStyle.ink)
+                .fixedSize(horizontal: false, vertical: true)
+            Text(citationSummary)
+                .font(.caption)
+                .foregroundStyle(PopiStyle.secondaryInk)
+        }
+        .frame(maxWidth: .infinity, alignment: .leading)
+        .accessibilityElement(children: .combine)
+        .accessibilityLabel(
+            "\(edge.kind.rawValue) from \(fromLabel) to \(toLabel). \(citationSummary)"
+        )
     }
 }
 

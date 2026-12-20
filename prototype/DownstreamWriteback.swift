@@ -1,4 +1,5 @@
 import Foundation
+import CryptoKit
 
 // Downstream writeback (Build 44).
 //
@@ -58,5 +59,41 @@ enum DownstreamWriteback {
         guard !occurrences.isEmpty else { return "" }
         return occurrences.map { "• \($0.subject) — \($0.state.rawValue)" }
             .joined(separator: "\n")
+    }
+
+    /// A stable, deterministic occurrence id derived from the occurrence key
+    /// (source + the line the request/decision was anchored on). Re-running a
+    /// scan rewrites the same id, never duplicates; identity is provenance, not
+    /// a similarity score.
+    static func occurrenceID(for trackKey: String) -> UUID {
+        let digest = SHA256.hash(data: Data(trackKey.utf8))
+        var bytes = Array(digest.prefix(16))
+        bytes[6] = (bytes[6] & 0x0F) | 0x50 // version 5
+        bytes[8] = (bytes[8] & 0x3F) | 0x80 // RFC 4122 variant
+        return bytes.withUnsafeBytes { raw in
+            UUID(uuid: (
+                raw[0], raw[1], raw[2], raw[3], raw[4], raw[5], raw[6], raw[7],
+                raw[8], raw[9], raw[10], raw[11], raw[12], raw[13], raw[14], raw[15]
+            ))
+        }
+    }
+
+    /// Promotes reconciled occurrences into persistent, state-bearing records
+    /// with a stable id. Per-source for now: cross-recording identity resolution
+    /// (the model-assisted resolve pass) is layered on later without losing
+    /// these bars — the store already keys them by a stable id, not by words.
+    static func reconcile(
+        _ stored: [DownstreamStoredObservation],
+        sourceID: String
+    ) -> [DownstreamOccurrence] {
+        occurrences(stored).map { occurrence in
+            DownstreamOccurrence(
+                id: occurrenceID(for: occurrence.trackKey),
+                project: sourceID,
+                subject: occurrence.subject,
+                state: occurrence.state,
+                confirmedOwner: nil
+            )
+        }
     }
 }

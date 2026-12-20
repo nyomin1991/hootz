@@ -56,6 +56,39 @@ struct TaskHitInfo: Equatable, Sendable {
     /// True when the cited segment still exists and its text still equals the
     /// line the item was read from.
     let provenanceIsCurrent: Bool
+    /// Non-nil only for downstream-Ask evidence mapped from a reconciled
+    /// `DownstreamOccurrence`. Holds the closed state token verbatim
+    /// (pending/open/blocked/done/cancelled/decided); nil for ordinary
+    /// meeting action items.
+    let downstreamState: String?
+    /// Stable occurrence id for downstream-Ask evidence; nil otherwise.
+    let downstreamOccurrenceID: UUID?
+
+    init(
+        id: UUID,
+        owner: String?,
+        due: String?,
+        confirmed: Bool,
+        completed: Bool,
+        evidence: String,
+        sourceText: String,
+        provenanceIsCurrent: Bool,
+        downstreamState: String? = nil,
+        downstreamOccurrenceID: UUID? = nil
+    ) {
+        self.id = id
+        self.owner = owner
+        self.due = due
+        self.confirmed = confirmed
+        self.completed = completed
+        self.evidence = evidence
+        self.sourceText = sourceText
+        self.provenanceIsCurrent = provenanceIsCurrent
+        self.downstreamState = downstreamState
+        self.downstreamOccurrenceID = downstreamOccurrenceID
+    }
+
+    var isDownstream: Bool { downstreamState != nil }
 }
 
 /// One retrieval result: a transcript segment, a whole-meeting title match,
@@ -160,6 +193,15 @@ struct AskEvidence: Identifiable, Equatable, Sendable {
         self.hit = hit
         self.sourceText = sourceText
         self.occurredAt = occurredAt
+    }
+
+    /// Text used for claim-grounding checks. A downstream occurrence keeps
+    /// the verbatim subject in `sourceText`; its reconciled state token is
+    /// authoritative metadata, so it joins the grounding quote without
+    /// rewriting the subject.
+    var groundingText: String {
+        guard let state = hit.task?.downstreamState else { return sourceText }
+        return "\(sourceText) — \(state)"
     }
 }
 
@@ -854,6 +896,343 @@ enum MemorySearch {
         hit.kind == .transcript
     }
 
+    // MARK: Downstream Ask evidence
+
+    /// Deterministic question intent used to select reconciled downstream
+    /// occurrences. Keyword/state rules only: no model and no embeddings.
+    private enum DownstreamQuestionIntent {
+        case owe
+        case decided
+        case changed
+        case said
+        case done
+        case cancelled
+        case general
+    }
+
+    private static let downstreamChangedWords: Set<String> = [
+        "changed", "change", "changes", "changing", "updated", "update", "updates",
+        "revised", "revision", "revisions", "superseded", "reversed", "reversal",
+        "switched", "switch", "modified", "modify"
+    ]
+    private static let downstreamDecidedWords: Set<String> = [
+        "decide", "decided", "decides", "deciding", "decision", "decisions",
+        "agreed", "agree", "agreement", "approved", "approve", "chose", "chosen",
+        "settled", "concluded"
+    ]
+    private static let downstreamOweWords: Set<String> = [
+        "owe", "owes", "owed", "open", "opened", "blocked", "pending",
+        "unfinished", "outstanding", "todo", "task", "tasks", "commitment",
+        "commitments", "assigned"
+    ]
+    private static let downstreamSaidWords: Set<String> = [
+        "said", "say", "says", "told", "tell", "tells", "mentioned", "mention",
+        "mentions", "spoke", "spoken", "discussed", "discuss"
+    ]
+    private static let downstreamDoneWords: Set<String> = [
+        "done", "completed", "complete", "finished", "closed"
+    ]
+    private static let downstreamCancelledWords: Set<String> = [
+        "cancelled", "canceled", "cancel", "cancels"
+    ]
+
+    private static let downstreamQuestionStopwords: Set<String> = askStopwords.union(askGenericQuestionTokens).union([
+        "owe", "owes", "owed", "open", "opened", "blocked", "blocking", "pending",
+        "unfinished", "outstanding", "todo", "task", "tasks", "action", "item",
+        "items", "commitment", "commitments", "assigned", "changed", "change",
+        "changes", "changing", "updated", "update", "updates", "revised",
+        "revision", "revisions", "superseded", "reversed", "switched", "modified",
+        "decide", "decided", "decides", "deciding", "decision", "decisions",
+        "agreed", "agree", "agreement", "approved", "approve", "chose", "chosen",
+        "settled", "concluded", "said", "say", "says", "told", "tell", "tells",
+        "mentioned", "mention", "mentions", "spoke", "spoken", "discussed",
+        "discuss", "done", "completed", "complete", "finished", "closed",
+        "cancelled", "canceled", "cancel", "cancels", "still", "status", "state",
+        "currently", "now", "latest", "recent", "recently", "new", "since",
+        "monday", "tuesday", "wednesday", "thursday", "friday", "saturday",
+        "sunday", "january", "february", "march", "april", "may", "june",
+        "july", "august", "september", "october", "november", "december",
+        "week", "weeks", "day", "days", "month", "months", "year", "years"
+    ])
+
+    private static func downstreamIntent(for question: String) -> DownstreamQuestionIntent {
+        let folded = askFold(question).trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !folded.isEmpty else { return .general }
+        let words = Set(askTokens(in: folded).latin)
+        func has(_ set: Set<String>) -> Bool { !words.isDisjoint(with: set) }
+        func containsCJK(_ phrases: [String]) -> Bool {
+            phrases.contains { folded.contains($0) }
+        }
+
+        if has(downstreamChangedWords)
+            || containsCJK(["改变", "变更", "改了", "改了什么", "有什么变化", "更新", "后来"]) {
+            return .changed
+        }
+        if has(downstreamDecidedWords)
+            || containsCJK(["决定", "拍板", "敲定", "定了", "决定了"]) {
+            return .decided
+        }
+        if has(downstreamOweWords)
+            || containsCJK(["欠", "待办", "未完成", "阻塞", "还没做", "要做"])
+            || askContainsPhrase(folded, "on my plate")
+            || askContainsPhrase(folded, "need to do") {
+            return .owe
+        }
+        if has(downstreamSaidWords)
+            || containsCJK(["说什么", "说了", "提到", "谁说"]) {
+            return .said
+        }
+        if has(downstreamDoneWords)
+            || containsCJK(["完成了", "已做", "做完"]) {
+            return .done
+        }
+        if has(downstreamCancelledWords)
+            || containsCJK(["取消"]) {
+            return .cancelled
+        }
+        return .general
+    }
+
+    /// Content words left after removing question and state words. Used only
+    /// when the question names a person or subject; empty means "no subject
+    /// narrowing" for the state-driven intents.
+    private static func downstreamContentTerms(for question: String) -> [String] {
+        let folded = askFold(question).trimmingCharacters(in: .whitespacesAndNewlines)
+        let tokens = askTokens(in: folded).latin
+        var terms: [String] = []
+        for token in tokens where (token.count >= 2 || token.contains(where: \.isNumber)) {
+            guard !downstreamQuestionStopwords.contains(token) else { continue }
+            guard !terms.contains(token) else { continue }
+            terms.append(token)
+        }
+        return terms
+    }
+
+    private static func downstreamStateMatches(
+        _ occurrence: DownstreamOccurrence,
+        intent: DownstreamQuestionIntent
+    ) -> Bool {
+        switch intent {
+        case .owe:
+            return occurrence.state == .pending
+                || occurrence.state == .open
+                || occurrence.state == .blocked
+        case .decided:
+            return occurrence.state == .decided
+        case .changed:
+            return occurrence.state == .done || hasChangeMarker(occurrence.subject)
+        case .done:
+            return occurrence.state == .done
+        case .cancelled:
+            return occurrence.state == .cancelled
+        case .said, .general:
+            return true
+        }
+    }
+
+    private static func downstreamOccurrenceMatchesTerms(
+        _ occurrence: DownstreamOccurrence,
+        terms: [String]
+    ) -> Bool {
+        guard !terms.isEmpty else { return true }
+        let haystack = askFold(
+            occurrence.subject + " " + (occurrence.confirmedOwner ?? "")
+        )
+        let tokens = askTokens(in: haystack).latin
+        let tokenSet = Set(tokens)
+        let stems = Set(tokens.map(askStem))
+        for term in terms {
+            guard askTokenInSet(term, tokens: tokenSet, stems: stems) else { return false }
+        }
+        return true
+    }
+
+    /// Deterministic selection of reconciled occurrences for a question.
+    /// "owe/open/blocked" keeps pending/open/blocked; "decided" keeps decided;
+    /// "changed" keeps done plus subjects carrying a change marker; "said"
+    /// keeps any state and narrows by subject/owner terms when present.
+    private static func matchedDownstreamOccurrences(
+        _ occurrences: [DownstreamOccurrence],
+        question: String
+    ) -> [DownstreamOccurrence] {
+        let intent = downstreamIntent(for: question)
+        let terms = downstreamContentTerms(for: question)
+        var seen = Set<UUID>()
+        var selected: [DownstreamOccurrence] = []
+        for occurrence in occurrences {
+            guard seen.insert(occurrence.id).inserted else { continue }
+            guard downstreamStateMatches(occurrence, intent: intent) else { continue }
+            switch intent {
+            case .said, .general:
+                guard !terms.isEmpty,
+                      downstreamOccurrenceMatchesTerms(occurrence, terms: terms)
+                else { continue }
+            case .owe, .decided, .changed, .done, .cancelled:
+                if !terms.isEmpty,
+                   !downstreamOccurrenceMatchesTerms(occurrence, terms: terms) {
+                    continue
+                }
+            }
+            selected.append(occurrence)
+        }
+        return selected
+    }
+
+    /// Exact transcript segment ids for downstream occurrences when a
+    /// relation's `support` carries them and both endpoints belong to the same
+    /// ingestion source. Never guesses a segment across meetings.
+    private static func downstreamSegmentIDs(
+        occurrences: [DownstreamOccurrence],
+        relations: [DownstreamRelation]
+    ) -> [UUID: String] {
+        guard !relations.isEmpty else { return [:] }
+        var projectByID: [UUID: String] = [:]
+        for occurrence in occurrences {
+            if projectByID[occurrence.id] == nil, let project = occurrence.project {
+                projectByID[occurrence.id] = project
+            }
+        }
+        var result: [UUID: String] = [:]
+        for relation in relations {
+            guard relation.kind != .unrelated else { continue }
+            guard let fromProject = projectByID[relation.from],
+                  let toProject = projectByID[relation.to],
+                  fromProject == toProject
+            else { continue }
+            guard let segmentID = relation.support.lazy
+                .map(\.segment.segmentID)
+                .first(where: { !$0.isEmpty })
+            else { continue }
+            if result[relation.from] == nil { result[relation.from] = segmentID }
+            if result[relation.to] == nil { result[relation.to] = segmentID }
+        }
+        return result
+    }
+
+    private static func makeDownstreamEvidence(
+        _ selected: [DownstreamOccurrence],
+        allOccurrences: [DownstreamOccurrence],
+        relations: [DownstreamRelation]
+    ) -> [AskEvidence] {
+        guard !selected.isEmpty else { return [] }
+        let segmentIDs = downstreamSegmentIDs(occurrences: allOccurrences, relations: relations)
+        return selected.enumerated().map { offset, occurrence in
+            let sourceID: UUID
+            if let project = occurrence.project,
+               project.hasPrefix("meeting."),
+               let parsed = UUID(uuidString: String(project.dropFirst("meeting.".count))) {
+                sourceID = parsed
+            } else {
+                sourceID = occurrence.id
+            }
+            let task = TaskHitInfo(
+                id: occurrence.id,
+                owner: occurrence.confirmedOwner,
+                due: nil,
+                confirmed: true,
+                completed: occurrence.state == .done,
+                evidence: occurrence.subject,
+                sourceText: occurrence.subject,
+                provenanceIsCurrent: true,
+                downstreamState: occurrence.state.rawValue,
+                downstreamOccurrenceID: occurrence.id
+            )
+            let hit = SearchHit(
+                source: MemoryLink(kind: .meeting, id: sourceID),
+                segmentID: segmentIDs[occurrence.id],
+                title: occurrence.subject,
+                text: occurrence.state.rawValue,
+                timestamp: nil,
+                locale: nil,
+                kind: .task,
+                task: task
+            )
+            return AskEvidence(
+                number: offset + 1,
+                hit: hit,
+                sourceText: occurrence.subject,
+                occurredAt: nil
+            )
+        }
+    }
+
+    /// Maps reconciled downstream occurrences matching the question onto the
+    /// existing `AskEvidence` / `.task` citation shape. The subject is copied
+    /// verbatim into both the hit title and `sourceText` (the quote); the
+    /// reconciled state travels in the hit text and `TaskHitInfo.downstreamState`.
+    /// Pure and deterministic: keyword/state filtering only.
+    static func downstreamEvidence(
+        _ occurrences: [DownstreamOccurrence],
+        question: String,
+        relations: [DownstreamRelation] = []
+    ) -> [AskEvidence] {
+        let selected = matchedDownstreamOccurrences(occurrences, question: question)
+        return makeDownstreamEvidence(
+            selected,
+            allOccurrences: occurrences,
+            relations: relations
+        )
+    }
+
+    /// Ask extension point: downstream evidence plus a short deterministic
+    /// bullet scaffold ("• I owe: … — open") for callers to show when no
+    /// cited meeting/transcript evidence resolves.
+    static func askWithDownstream(
+        question: String,
+        occurrences: [DownstreamOccurrence],
+        relations: [DownstreamRelation]
+    ) -> (evidence: [AskEvidence], scaffold: String) {
+        let selected = matchedDownstreamOccurrences(occurrences, question: question)
+        guard !selected.isEmpty else { return ([], "") }
+        let evidence = makeDownstreamEvidence(
+            selected,
+            allOccurrences: occurrences,
+            relations: relations
+        )
+        let intent = downstreamIntent(for: question)
+        let lines = selected.prefix(3).map { occurrence -> String in
+            let prefix: String
+            switch intent {
+            case .owe: prefix = "• I owe: "
+            case .decided: prefix = "• Decided: "
+            case .changed: prefix = "• Changed: "
+            case .done: prefix = "• Done: "
+            case .cancelled: prefix = "• Cancelled: "
+            case .said, .general: prefix = "• "
+            }
+            return "\(prefix)\(occurrence.subject) — \(occurrence.state.rawValue)"
+        }
+        return (evidence, lines.joined(separator: "\n"))
+    }
+
+    /// Convenience merge for the existing Ask flow: appends downstream
+    /// evidence after already-numbered evidence, renumbering so citations stay
+    /// unique, and returns the updated evidence plus the fallback scaffold.
+    static func appendDownstreamEvidence(
+        to base: [AskEvidence],
+        occurrences: [DownstreamOccurrence],
+        relations: [DownstreamRelation] = [],
+        question: String,
+        limit: Int = evidenceLimit
+    ) -> (evidence: [AskEvidence], scaffold: String) {
+        let result = askWithDownstream(
+            question: question,
+            occurrences: occurrences,
+            relations: relations
+        )
+        guard !result.evidence.isEmpty else { return (base, result.scaffold) }
+        let room = max(0, limit - base.count)
+        let extra = result.evidence.prefix(room).map { item in
+            AskEvidence(
+                number: base.count + item.number,
+                hit: item.hit,
+                sourceText: item.sourceText,
+                occurredAt: item.occurredAt
+            )
+        }
+        return (base + extra, result.scaffold)
+    }
+
     // MARK: Ask prompt
 
     /// The grounded-answering prompt: numbered transcript evidence, explicit
@@ -905,8 +1284,12 @@ enum MemorySearch {
                 }
                 lines.append("[\(item.number)] Reviewable memory (\(state), derived — not recorded speech) — \(item.hit.title): \(clamped(item.sourceText, to: 300))")
             case .task:
-                let state = (item.hit.task?.confirmed ?? false) ? "confirmed" : "suggested"
-                lines.append("[\(item.number)] Action item (\(state), derived — not recorded speech) — \(item.hit.title)\(timestamp): \(clamped(item.hit.text, to: 200)) | source line: \(clamped(item.sourceText, to: 200))")
+                if let downstream = item.hit.task?.downstreamState {
+                    lines.append("[\(item.number)] Action item (downstream occurrence, state: \(downstream), derived — not recorded speech) — \(item.hit.title): \(clamped(item.sourceText, to: 300))")
+                } else {
+                    let state = (item.hit.task?.confirmed ?? false) ? "confirmed" : "suggested"
+                    lines.append("[\(item.number)] Action item (\(state), derived — not recorded speech) — \(item.hit.title)\(timestamp): \(clamped(item.hit.text, to: 200)) | source line: \(clamped(item.sourceText, to: 200))")
+                }
             }
         }
         return lines.joined(separator: "\n")
@@ -1031,8 +1414,8 @@ enum MemorySearch {
                 allCitations.append(number)
             }
             let citedItems = citations.compactMap { evidenceByNumber[$0] }
-            let quotePool = citedItems.map(\.sourceText).joined(separator: "\n")
-            var supported = citedItems.contains { claimIsSupported(draft.text, by: $0.sourceText) }
+            let quotePool = citedItems.map(\.groundingText).joined(separator: "\n")
+            var supported = citedItems.contains { claimIsSupported(draft.text, by: $0.groundingText) }
                 || claimIsSupported(draft.text, by: quotePool)
             // A claim that explicitly attributes its content to recorded
             // speech must cite at least one recorded transcript passage; a
@@ -1096,7 +1479,8 @@ enum MemorySearch {
         _ evidence: [AskEvidence],
         meetings: [MeetingRecord],
         notes: [NoteRecord]? = nil,
-        facts: [MemoryFact]? = nil
+        facts: [MemoryFact]? = nil,
+        downstream: [DownstreamOccurrence]? = nil
     ) -> [Bool] {
         evidence.map { item in
             switch item.hit.kind {
@@ -1146,8 +1530,19 @@ enum MemorySearch {
                     return true
                 }
             case .task:
-                guard let task = item.hit.task,
-                      let segmentID = item.hit.segmentID,
+                guard let task = item.hit.task else { return false }
+                if let state = task.downstreamState {
+                    if let downstream {
+                        guard let occurrence = downstream.first(where: { $0.id == task.id }) else {
+                            return false
+                        }
+                        return occurrence.state.rawValue == state
+                            && occurrence.subject == item.sourceText
+                            && item.hit.title == occurrence.subject
+                    }
+                    return item.sourceText == task.sourceText && item.hit.text == state
+                }
+                guard let segmentID = item.hit.segmentID,
                       let meeting = meetings.first(where: { $0.id == item.hit.source.id }),
                       meeting.title == item.hit.title,
                       let segment = meeting.segments.first(where: { $0.id == segmentID }),
@@ -4093,13 +4488,19 @@ extension MemorySearch {
             }
             let fallback: (text: String, score: Int)? = sentences.first.map { (text: $0, score: 0) }
             guard let chosen = best ?? fallback else { continue }
-            let words = chosen.text.split(whereSeparator: \.isWhitespace).count
+            let answerText: String
+            if let state = item.hit.task?.downstreamState {
+                answerText = "\(chosen.text) — \(state)"
+            } else {
+                answerText = chosen.text
+            }
+            let words = answerText.split(whereSeparator: \.isWhitespace).count
             // Bound the composed answer to roughly 80 words / 3 citations.
             if picks.count >= 3 { break }
             if picks.count >= 1, wordBudget + words > 75 { continue }
             if picks.count == 0, words > 80 { continue }
             if usedNumbers.insert(item.number).inserted {
-                picks.append(Pick(number: item.number, text: chosen.text))
+                picks.append(Pick(number: item.number, text: answerText))
                 wordBudget += words
             }
         }

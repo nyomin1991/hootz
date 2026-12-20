@@ -238,4 +238,33 @@ actor DownstreamService {
     func summaryLines(sourceID: String) async -> String {
         DownstreamWriteback.summaryLines(await occurrences(sourceID: sourceID))
     }
+
+    /// Reconciles a source's observations into persistent occurrences with
+    /// stable ids (idempotent upserts). No model, no speculative linking.
+    func reconcile(sourceID: String) async {
+        guard DownstreamService.isEnabled, let database else { return }
+        let stored = await database.observations(sourceID: sourceID)
+        guard !stored.isEmpty else { return }
+        for row in DownstreamWriteback.reconcile(stored, sourceID: sourceID) {
+            try? await database.upsertOccurrence(row)
+        }
+    }
+
+    /// Drains one source's backlog now (a "Process now" action), waking the
+    /// coordinator's run loop for that source. No-op when disabled or nothing
+    /// is queued; safe to call repeatedly.
+    func processNow(sourceID: String) async {
+        guard DownstreamService.isEnabled, let coordinator else { return }
+        await coordinator.runBacklogged(from: sourceID)
+    }
+
+    /// Every reconciled occurrence across sources, for Ask and the mind map.
+    func occurrences() async -> [DownstreamOccurrence] {
+        await database?.occurrences() ?? []
+    }
+
+    /// Relation edges (empty until the model-assisted resolve populates them).
+    func relations() async -> [DownstreamRelation] {
+        await database?.relations() ?? []
+    }
 }

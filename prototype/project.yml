@@ -9,7 +9,7 @@ options:
   minimumXcodeGenVersion: "2.46.0"
 settings:
   base:
-    CURRENT_PROJECT_VERSION: "45"
+    CURRENT_PROJECT_VERSION: "46"
     MARKETING_VERSION: "2.0"
 packages:
   MLXAudio:
@@ -94,6 +94,7 @@ targets:
       - BetaMemoriesView.swift
       - MemorySearch.swift
       - KnowledgeMapView.swift
+      - DownstreamKnowledgeGraph.swift
       # Downstream orchestrator (Build 42): shared contract, SQLite ledger,
       # range planning + on-device inference, the scheduling coordinator, and
       # the app-facing façade that wires them into transcript promotion. The

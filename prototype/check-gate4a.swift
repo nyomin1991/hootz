@@ -30,7 +30,7 @@ import Foundation
 // Foundation only. Compile on a Mac with Xcode 27:
 //   xcrun swiftc -parse-as-library prototype/MeetingHistoryView.swift \
 //     prototype/MemoryModels.swift prototype/MeetingMemories.swift \
-//     prototype/MemorySearch.swift prototype/SearchDate.swift \
+//     prototype/DownstreamModels.swift prototype/MemorySearch.swift prototype/SearchDate.swift \
 //     prototype/ChatHistory.swift prototype/ExtractiveSummarizer.swift \
 //     prototype/check-gate4a.swift -o /tmp/hootz-check-gate4a
 //   /tmp/hootz-check-gate4a
