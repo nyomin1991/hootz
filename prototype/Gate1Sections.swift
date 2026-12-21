@@ -5295,30 +5295,6 @@ final class SpeechProbe {
         try persist(updated)
     }
 
-    /// Explicit "Find people" action (Gate 4 groundwork): deterministically
-    /// derives reviewable person suggestions from this meeting's stored
-    /// transcript plus the speaker names the founder confirmed, cites the
-    /// segments each one came from, and persists them. It never derives
-    /// anything on meeting open, on transcript commit, or implicitly after a
-    /// correction; it returns the suggestion count.
-    /// The Knowledge Map / search index read `meeting.personReferences` and
-    /// must drop an entry when `isStalePersonReference` says its citations
-    /// are gone (see `MeetingRecord.refreshingPersonReferences`).
-    func findPeople(meetingID: UUID) throws -> Int {
-        guard storageReady else { throw ProbeError("Local meeting storage is unavailable.") }
-        guard let index = store.meetings.firstIndex(where: { $0.id == meetingID }) else {
-            throw ProbeError("That meeting is no longer available.")
-        }
-        var updated = store
-        let references = updated.meetings[index].refreshingPersonReferences()
-        guard updated.meetings[index].personReferences != references else {
-            return references?.count ?? 0
-        }
-        updated.meetings[index].personReferences = references
-        try persist(updated)
-        return references?.count ?? 0
-    }
-
     func deleteMeeting(_ id: UUID) throws {
         guard storageReady else { throw ProbeError("Local meeting storage is unavailable.") }
         guard let removedIndex = store.meetings.firstIndex(where: { $0.id == id }) else { return }
@@ -5799,7 +5775,7 @@ final class SpeechProbe {
         // occurrences that still exist (nothing is invented, nothing is
         // auto-extracted from a meeting that never ran Find people).
         if meeting.personReferences != nil {
-            meeting.personReferences = meeting.refreshingPersonReferences()
+            meeting.personReferences = meeting.refreshingPersonReferences(afterTranscriptCorrection: true)
         }
         // M7: an unconfirmed calendar-event suggestion that cited the corrected
         // line is invalidated outright; a confirmed one stays stored and is
@@ -7349,30 +7325,14 @@ final class SpeechProbe {
         try persist(updated)
     }
 
-    /// The evidence-ready callback: once a source's change scan is fully covered,
-    /// reconcile its observations and write the resulting tasks into the
-    /// meeting's action items. The mapping derives a deterministic owner and
-    /// due date from the verbatim trigger line (CommitmentSpotter) and skips
-    /// completed/cancelled history. Idempotent — `ActionItemTriage.plan` merges
-    /// by subject, so a re-fire never duplicates.
+    /// Publish indexed changes for evidence and Ask once the scan is complete.
+    /// Meeting tasks are written by semantic meeting analysis.
     func applyDownstreamEvidence(sourceID: String) async {
         guard DownstreamService.isEnabled else { return }
-        guard sourceID.hasPrefix("meeting."),
-              let meetingID = UUID(uuidString: String(sourceID.dropFirst("meeting.".count))) else { return }
+        guard sourceID.hasPrefix("meeting.") else { return }
         let coverage = await DownstreamService.shared.coverage(sourceID: sourceID)
         guard coverage.total > 0, coverage.done >= coverage.total else { return }
         await DownstreamService.shared.reconcile(sourceID: sourceID)
-        let occurrences = await DownstreamService.shared.occurrences(sourceID: sourceID)
-        guard !occurrences.isEmpty else { return }
-        guard let meeting = store.meetings.first(where: { $0.id == meetingID }) else { return }
-        let mapped = DownstreamActionMapping.map(
-            occurrences,
-            referenceDate: meeting.createdAt,
-            calendar: .current
-        )
-        let items = DownstreamActionMapping.proposedItems(mapped.filter { !$0.completed })
-        guard !items.isEmpty else { return }
-        try? saveActionItems(items, for: meetingID)
     }
 
     /// Local confirmation: marks one suggestion confirmed so regeneration
@@ -7618,17 +7578,23 @@ final class SpeechProbe {
         return attempt.backend.annotate(notice) ?? notice
     }
 
-    /// Merges already-validated incoming facts into storage, dropping any
-    /// claim already stored in the same source record. Existing facts —
-    /// including a confirmation — are never modified, so regeneration is
-    /// idempotent.
-    func saveFacts(_ incoming: [MemoryFact]) throws {
+    /// A complete analysis can retire unsupported pending suggestions from
+    /// that meeting. Reviewed facts keep their identity and review state.
+    func saveFacts(_ incoming: [MemoryFact], replacingSuggestionsFor meetingID: UUID? = nil) throws {
         guard storageReady else { throw ProbeError("Local meeting storage is unavailable.") }
-        guard !incoming.isEmpty else { return }
         let plan = MemoryFactPlanner.plan(existing: facts, incoming: incoming, now: Date())
-        guard plan.hasChanges else { return }
+        var resulting = plan.resultingFacts
+        if let meetingID {
+            let supported = Set(plan.duplicates.map(\.existingID) + plan.insertions.map(\.id))
+            resulting.removeAll { fact in
+                fact.source?.kind == .meeting && fact.source?.recordID == meetingID
+                    && fact.state == .suggested && fact.createdAt == fact.updatedAt
+                    && !supported.contains(fact.id)
+            }
+        }
+        guard resulting != facts else { return }
         var updated = store
-        updated.facts = plan.resultingFacts
+        updated.facts = resulting
         try persist(updated, meetingRowsChanged: false)
     }
 

@@ -34,9 +34,26 @@ verifies that neither the resources nor the engine symbols ship in the app.
 ## Model weights (not distributed here)
 
 No model weights are embedded in the repository or the IPA. At runtime the
-app downloads models from Hugging Face (Polyglot ASR, Qwen3, speaker
-diarization) and verifies them by size and SHA-256. Those weights are subject
-to their own licenses and model terms on their Hugging Face repository pages.
+app downloads models from Hugging Face (Polyglot ASR, speaker diarization, and
+the selectable on-device answer models) and verifies them by exact file size
+and SHA-256. Those weights are subject to their own licenses and model terms
+on their Hugging Face repository pages, not to Hootz's Apache-2.0 license.
+
+The selectable answer-model snapshots pinned in
+`prototype/QwenAskModel.swift` are:
+
+| Display name | Hugging Face snapshot | Upstream model license |
+| --- | --- | --- |
+| Qwen3 1.7B | `mlx-community/Qwen3-1.7B-4bit` | Apache-2.0 |
+| Qwen3 4B | `mlx-community/Qwen3-4B-4bit` | Apache-2.0 |
+| Qwen3.5 2B | `mlx-community/Qwen3.5-2B-4bit` | Apache-2.0 |
+| Gemma 4 E2B | `mlx-community/gemma-4-e2b-it-4bit` | Gemma Terms of Use (`license: gemma`) |
+
+The two newer snapshots are MLX conversions of multimodal checkpoints
+(`mlx-vlm`); Hootz runs only their text backbones and does not load their
+vision or audio tower weights. Gemma 4 weights are governed by the Gemma Terms
+of Use (including its prohibited-use policy), which is separate from and
+additional to the terms of the other packages listed above.
 
 ## Apple frameworks
 

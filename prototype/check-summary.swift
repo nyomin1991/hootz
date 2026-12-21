@@ -1158,69 +1158,115 @@ struct CheckSummary {
             && appleReducePrompt.lowercased().contains("bullet"),
                "the Apple reduce prompt asks for a combined overview and bullets")
 
-        // Build 40: the unified chunk parser is tolerant and never exact-quote-checks.
+        // The proposed wording can be synthesized; the supporting quotes must resolve.
         let unifiedSegments = englishMeeting.segments
         let unifiedReply = """
         **SUMMARY:**
         The team kept the API and moved the launch.
 
-        - A|1|send the deck|Alex||Friday
+        - A|2|Share the demo by the end of the week|Maya||Friday|send the demo by Friday
         P|2|Sam|self
         E|1|launch|next Tuesday|
-        M|3|interesting|Prefers async standups.
+        M|3|interesting|The export button is no longer available.|export button was removed
+        M|1|interesting|There is a new import feature.|added an import button
         A|99|bogus|Nobody||Never
         stray line with no tag
         """
         let unified = UnifiedExtraction.parse(unifiedReply, segments: unifiedSegments)
         expect(unified.summary == "The team kept the API and moved the launch.",
                "unified parser reads the SUMMARY paragraph verbatim")
-        expect(unified.actions.count == 1 && unified.actions[0].task == "send the deck"
-            && unified.actions[0].owner == "Alex" && unified.actions[0].owedTo.isEmpty
+        expect(unified.actions.count == 1 && unified.actions[0].task == "Share the demo by the end of the week"
+            && unified.actions[0].owner == "Maya" && unified.actions[0].owedTo.isEmpty
             && unified.actions[0].due == "Friday",
                "unified parser reads A fields positionally")
-        expect(unified.actions[0].sourceText == unifiedSegments[0].text
-            && unified.actions[0].globalIndex == 0,
-               "unified evidence is the verbatim source line, chunk-local number globalised")
+        expect(unified.actions.first?.sourceText == unifiedSegments[1].text
+            && unified.actions.first?.evidence == "send the demo by Friday"
+            && unified.actions.first?.globalIndex == 1,
+               "unified evidence is a verbatim span in the cited line")
         expect(unified.people.count == 1 && unified.people[0].name == "Sam"
             && unified.people[0].signal == "self",
                "unified parser reads the self-introduced person")
         expect(unified.events.count == 1 && unified.events[0].wording == "launch",
                "unified parser reads a future event")
-        expect(unified.facts.count == 1 && unified.facts[0].fact == "Prefers async standups.",
-               "unified parser reads a durable fact")
-        expect(unified.rejectedLineCount == 1,
-               "an out-of-range source number is dropped and counted, never fatal")
+        expect(unified.facts.count == 1 && unified.facts[0].evidence == "export button was removed",
+               "unified parser keeps the supported memory and drops an invented quote")
+        expect(unified.rejectedLineCount == 2,
+               "bad sources and missing evidence are rejected")
 
-        #if canImport(FoundationModels)
-        let taskLine = segment("Maya will send the deck by Friday.", line: 101)
-        let eventLine = segment("The launch is next Tuesday.", line: 102)
-        let memoryLine = segment("I prefer async standups.", line: 103)
-        let repeatedEvent = segment("The launch is next Tuesday.", line: 104)
-        let analysisChunks = [[taskLine], [eventLine, memoryLine], [repeatedEvent]]
+        let taskLine = segment("If the diarrhoea is still there in seven days, bring him back to the vet.", line: 101)
+        let eventLine = segment("The team booked the launch for 明天.", line: 102)
+        let memoryLine = segment("My daughter Maya was born on June 15.", line: 103)
+        let repeatedEvent = segment("The team booked the launch for 明天.", line: 104)
+        let speakerLine = TranscriptSegment(
+            id: "en-US:105", locale: "en-US", lineIndex: 105,
+            text: "Hi, my name is Sam, and I spoke with Max.", timestamp: nil,
+            speakerLabel: "Speaker 2", speakerOrdinal: 2
+        )
+        let analysisMeeting = meeting([], createdAt: Date())
+        let analysisChunks = [[taskLine, speakerLine], [eventLine, memoryLine], [repeatedEvent]]
         let chunkResponder: @Sendable (String, Int) async throws -> String = { prompt, _ in
             if prompt.contains("Transcript:") {
-                if prompt.contains("Maya will") {
-                    return "SUMMARY: Maya agreed to send the deck.\nA|1|send the deck|Maya||Friday\nA|1|buy the team dinner|Maya||Friday"
+                if prompt.contains("Speaker 2: Hi") {
+                    return """
+                    SUMMARY: The vet gave conditional follow-up advice.
+                    A|1|Return to the vet in seven days if the diarrhoea persists||||bring him back to the vet
+                    A|1|Buy dinner||||buy the team dinner
+                    P|2|Max|mentioned
+                    P|2|Sam|self
+                    P|2|Alex|self
+                    """
                 }
-                if prompt.contains("I prefer") {
-                    return "SUMMARY: The launch was scheduled.\nE|1|launch|next Tuesday|\nM|2|interesting|I prefer async standups"
+                if prompt.contains("My daughter Maya") {
+                    return "SUMMARY: The launch was scheduled.\nE|1|Product launch|明天|\nE|1|Made-up event|下周五|\nM|2|interesting|Maya’s birthday is June 15.|Maya was born on June 15"
                 }
-                return "SUMMARY: The launch date was repeated.\nE|1|launch|next Tuesday|"
+                return "SUMMARY: The launch date was repeated.\nE|1|Product launch|明天|"
             }
-            return "Maya will send the deck, and the launch is scheduled for next Tuesday."
+            return "The vet gave follow-up advice, and the launch is scheduled for tomorrow."
         }
         let bundled = await MeetingSummaryEngine.summarizeUnifiedChunks(
-            meeting: englishMeeting, chunks: analysisChunks, language: .english,
+            meeting: analysisMeeting, chunks: analysisChunks, language: .english,
             backend: .qwen3, progress: .init(), respond: chunkResponder
         )
         expect(bundled.summary?.contains("and the launch") == true && bundled.coverage.isComplete,
                "the same chunk run stitches its prose into one complete summary")
-        expect(bundled.items.map(\.sourceID) == [taskLine.id] && bundled.items.first?.due == "Friday"
+        expect(bundled.items.map(\.sourceID) == [taskLine.id]
+            && bundled.items.first?.text == "Return to the vet in seven days if the diarrhoea persists"
+            && bundled.items.first?.due == nil
             && bundled.events.map(\.sourceID) == [eventLine.id]
+            && bundled.events.first?.title == "Product launch"
+            && bundled.events.first?.startDate != nil
             && bundled.facts.compactMap { $0.source?.segmentID } == [memoryLine.id],
-               "structured outputs retain source anchors, deduplicate events and drop ungrounded task wording")
+                "synthesized tasks, events and birthdays retain source anchors and reject fabricated evidence")
+        expect(bundled.people.map(\.displayName) == ["Max", "Sam"]
+            && bundled.people.first?.suggestedSpeakerOrdinal == nil
+            && bundled.people.last?.suggestedSpeakerOrdinal == 2,
+               "only cited names survive and only contextually identified people get a speaker suggestion")
+        let pastMeeting = meeting([], createdAt: Date(timeIntervalSince1970: 1_000))
+        let eventsOnly = await MeetingSummaryEngine.summarizeUnifiedChunks(
+            meeting: pastMeeting, chunks: [[segment("The launch is tomorrow.", line: 106)]],
+            language: .english, backend: .appleIntelligence, progress: .init(), outputs: .events
+        ) { prompt, _ in
+            guard prompt.contains("Return only these sections: E.") else {
+                throw MeetingInferenceIssue.emptyReply
+            }
+            return "E|1|Product launch|tomorrow|"
+        }
+        expect(eventsOnly.producedChunkCount == 1 && eventsOnly.events.isEmpty,
+               "a standalone event scan anchors tomorrow to the recording, not the scan")
+        let emptyTasks = await MeetingSummaryEngine.summarizeUnifiedChunks(
+            meeting: analysisMeeting, chunks: [[speakerLine]], language: .english,
+            backend: .appleIntelligence, progress: .init(), outputs: .actionItems
+        ) { _, _ in "NONE" }
+        expect(emptyTasks.producedChunkCount == 1 && emptyTasks.explicitlyEmptyChunkCount == 1 && emptyTasks.items.isEmpty,
+               "an explicit empty reply completes a standalone task scan")
+        let summaryOnly = await MeetingSummaryEngine.summarizeUnifiedChunks(
+            meeting: analysisMeeting, chunks: [[speakerLine]], language: .english,
+            backend: .appleIntelligence, progress: .init()
+        ) { _, _ in "SUMMARY: Two people exchanged introductions." }
+        expect(summaryOnly.coverage.isComplete && summaryOnly.explicitlyEmptyChunkCount == 0,
+               "a complete prose summary is not an explicit empty result for structured suggestions")
         let failedMerge = await MeetingSummaryEngine.summarizeUnifiedChunks(
-            meeting: englishMeeting, chunks: analysisChunks, language: .english,
+            meeting: analysisMeeting, chunks: analysisChunks, language: .english,
             backend: .appleIntelligence, progress: .init()
         ) { prompt, maxTokens in
             guard prompt.contains("Transcript:") else { throw MeetingInferenceIssue.emptyReply }
@@ -1240,7 +1286,6 @@ struct CheckSummary {
         }
         expect(longAnalysis.summary == "Combined note." && longAnalysis.producedChunkCount == 12,
                "long meetings reduce sequential batches instead of exceeding a single reducer prompt")
-        #endif
 
         // MARK: Typed evidence map-reduce (Build 35)
 

@@ -2024,7 +2024,10 @@ private struct HootzDailyRecapView: View {
                 }
 
                 attempted += 1
-                let notice = await probe.proposeActionItems(current.id)
+                // Same semantic action-items pass the meeting screen uses:
+                // the separate deterministic-first proposer no longer owns
+                // the Today batch.
+                let notice = await probe.analyzeMeeting(current.id, outputs: .actionItems)
 
                 guard !Task.isCancelled,
                       actionGeneration == generation,
@@ -3655,7 +3658,7 @@ private struct HootzSettingsView: View {
     @State private var readiness: SpeechReadinessReport?
     /// Plain-language result of the last explicit verify/install action.
     @State private var readinessNote: String?
-    /// R2: plain-language result of the last Qwen3 answer-model action.
+    /// R2: plain-language result of the last local answer-model action.
     @State private var qwenNote: String?
     /// Preview list for the "remove audio" sheet, recomputed on refresh.
     @State private var deletableAudioItems: [DeletableAudioItem] = []
@@ -4223,7 +4226,7 @@ private struct HootzSettingsView: View {
             HootzPrivacyRow(
                 icon: "lock.shield",
                 title: "On-device by design",
-                message: "Recording, transcription, search, and answers (Apple Intelligence or Qwen) run on this iPhone. No account or in-app telemetry."
+                message: "Recording, transcription, search, and answers (Apple Intelligence or a local model) run on this iPhone. No account or in-app telemetry."
             )
             HootzPrivacyRow(
                 icon: "trash",
@@ -4241,43 +4244,53 @@ private struct HootzSettingsView: View {
     }
 
     /// Build 37 "On-device intelligence": which on-device engine answers
-    /// (Apple Intelligence by default, Qwen3 as the explicit alternative —
-    /// never Private Cloud Compute on either side), Apple Intelligence's
-    /// availability on this iPhone, the Qwen3 size with three distinct claims
-    /// — Installed (exact file sizes), Verified (checksums matched this
-    /// session) and a real self-test — and the "Test selected model" control.
+    /// (Apple Intelligence by default, a local model as the explicit
+    /// alternative — never Private Cloud Compute on either side), Apple
+    /// Intelligence's availability on this iPhone, every local model choice
+    /// (Qwen3 1.7B/4B, Qwen3.5 2B, Gemma 4 E2B — named by the weights'
+    /// `displayName`) with three distinct claims — Installed (exact file
+    /// sizes), Verified (checksums matched this session) and a real self-test
+    /// — and the "Test selected model" control.
     private var answersSection: some View {
         Section {
             answerEnginePicker
 
             LabeledContent("Apple Intelligence", value: appleIntelligenceStatus)
             if appleIntelligenceStatus.hasPrefix("Unavailable") {
-                Text("Ask and summaries can use Qwen3 instead: choose it above and download a model below.")
+                Text("Ask and summaries can use a local model instead: choose it above and download a model below.")
                     .font(.caption)
                     .foregroundStyle(.secondary)
                     .fixedSize(horizontal: false, vertical: true)
             }
 
             if QwenAskSupport.includedInBuild {
-                Picker("Qwen3 model", selection: qwenSelectionBinding) {
-                    Text("1.7B (default)").tag(QwenAskWeights.small)
-                    Text("4B (more memory)").tag(QwenAskWeights.large)
+                Picker("Local model", selection: qwenSelectionBinding) {
+                    ForEach(QwenAskWeights.allCases, id: \.self) { size in
+                        // Plain String first: a ternary mixing an interpolated
+                        // and a plain branch is needlessly hard for the type
+                        // checker.
+                        let optionTitle: String = size == .small
+                            ? "\(size.displayName) (default)"
+                            : size.displayName
+                        Text(optionTitle).tag(size)
+                    }
                 }
                 .disabled(engineSettings.qwenDownloadInProgress
                           || engineSettings.qwenVerificationInProgress
                           || engineSettings.qwenRemovalInProgress
                           || engineSettings.selfTestInProgress)
 
-                // One measured line per size, so both are visible whichever
-                // one is selected. Byte totals come from the off-main disk
-                // measurement; nothing here touches the filesystem.
+                // One measured line per model, so every size is visible
+                // whichever one is selected. Byte totals come from the
+                // off-main disk measurement; nothing here touches the
+                // filesystem.
                 ForEach(QwenAskWeights.allCases, id: \.self) { size in
-                    LabeledContent("Qwen3 \(size.rawValue)", value: qwenSizeSummary(size))
+                    LabeledContent(size.displayName, value: qwenSizeSummary(size))
                 }
 
                 qwenModelControls
             } else {
-                Text("Qwen3 isn't included in this build. Search and Key points still work.")
+                Text("Local models aren't included in this build. Search and Key points still work.")
                     .foregroundStyle(.secondary)
             }
 
@@ -4306,14 +4319,14 @@ private struct HootzSettingsView: View {
         if QwenAskSupport.includedInBuild {
             Picker("Answers and summaries use", selection: answerEngineBinding) {
                 Text("Apple Intelligence (on device)").tag(true)
-                Text("Qwen3 (on device)").tag(false)
+                Text("\(engineSettings.qwenSelection.displayName) (on device)").tag(false)
             }
         } else {
             LabeledContent(
                 "Answers and summaries use",
                 value: engineSettings.prefersAppleIntelligence
                     ? "Apple Intelligence (on device)"
-                    : "Qwen3 (not included in this build)"
+                    : "Local model (not included in this build)"
             )
         }
     }
@@ -4349,7 +4362,7 @@ private struct HootzSettingsView: View {
         #endif
     }
 
-    /// Build 37: the three Qwen3 claims, kept apart on purpose.
+    /// Build 37: the three local-model claims, kept apart on purpose.
     ///
     ///   * `.installed`  — every pinned file is present at its exact size.
     ///   * `.verified`   — those files hashed to their pinned digests in this
@@ -4548,7 +4561,7 @@ private struct HootzSettingsView: View {
                 if engineSettings.qwenInstallStatus[selection]?.isInstalled == true {
                     engineSettings.noteQwenFilesVerified(selection, milliseconds: nil)
                     engineSettings.setQwenModelState(.installed)
-                    qwenNote = "Qwen3 \(selection.rawValue) downloaded. Every file matched its checksum."
+                    qwenNote = "\(selection.displayName) downloaded. Every file matched its checksum."
                 } else {
                     let message = "The download ended but the files on this iPhone are incomplete. "
                         + "Download again; finished files are kept."
@@ -4605,17 +4618,17 @@ private struct HootzSettingsView: View {
     private func qwenVerificationNote(_ outcome: QwenVerificationOutcome) -> String {
         switch outcome {
         case .verified(let weights):
-            return "Verified: all files of Qwen3 \(weights.rawValue) match their pinned SHA-256 checksums."
+            return "Verified: all files of \(weights.displayName) match their pinned SHA-256 checksums."
         case .incomplete(let weights):
-            return "Verify failed: files of Qwen3 \(weights.rawValue) are missing or not the expected "
+            return "Verify failed: files of \(weights.displayName) are missing or not the expected "
                 + "size, so nothing was hashed. Download again; finished files are kept."
         case .integrityMismatch(let weights):
-            return "Verify failed: a file of Qwen3 \(weights.rawValue) doesn't match its checksum. "
+            return "Verify failed: a file of \(weights.displayName) doesn't match its checksum. "
                 + "Hootz won't load it until you remove the model and download it again."
         case .failed(let weights, let cancelled):
             return cancelled
                 ? "Check cancelled."
-                : "Couldn't finish checking Qwen3 \(weights.rawValue): a file couldn't be read. Try again."
+                : "Couldn't finish checking \(weights.displayName): a file couldn't be read. Try again."
         case .skippedDownloadInProgress:
             return "Verify skipped: a download is in progress."
         }
@@ -4627,7 +4640,7 @@ private struct HootzSettingsView: View {
             do {
                 switch try await engineSettings.removeQwenModel() {
                 case .removed(let weights, let bytes):
-                    qwenNote = "Qwen3 \(weights.rawValue) removed"
+                    qwenNote = "\(weights.displayName) removed"
                         + (bytes > 0 ? " (\(bytes.formatted(.byteCount(style: .file))) freed)" : "")
                         + ". Search and Key points still work."
                 case .nothingToRemove:
@@ -4683,7 +4696,7 @@ private struct HootzSettingsView: View {
             .fixedSize(horizontal: false, vertical: true)
     }
 
-    /// Qwen3 shares the phone's memory with transcription, so its test waits
+    /// A local model shares the phone's memory with transcription, so its test waits
     /// for a recording or transcription to finish; Apple Intelligence does
     /// not, and can be tested while they run.
     private var canStartSelfTest: Bool {
@@ -4767,8 +4780,16 @@ private struct HootzSettingsView: View {
         }
     }
 
+    /// Checkpoints store `QwenAskWeights.rawValue` in `modelName` (retained
+    /// unchanged so older checkpoints keep decoding); the display name comes
+    /// from the enum, falling back to the legacy "Qwen3 <raw>" wording for a
+    /// stored value this build doesn't know.
     private func selfTestName(_ checkpoint: ModelSelfTestCheckpoint) -> String {
-        checkpoint.engine == .qwen3 ? "Qwen3 \(checkpoint.modelName)" : "Apple Intelligence"
+        guard checkpoint.engine == .qwen3 else { return "Apple Intelligence" }
+        if let weights = QwenAskWeights(rawValue: checkpoint.modelName) {
+            return weights.displayName
+        }
+        return "Qwen3 \(checkpoint.modelName)"
     }
 
     private func interruptedStageText(_ stage: ModelSelfTestStage) -> String {
@@ -5004,10 +5025,11 @@ private struct HootzSettingsView: View {
             LabeledContent("Library database", value: storageBytesText(storageReport?.librarySQLiteBytes))
             LabeledContent("Speech model", value: modelStorageText)
             // Build 37: the C7 "Speech model" figure covers Polyglot-Lion only.
-            // Qwen3 lives in its own cache; both sizes are listed from the
-            // same off-main measurement the intelligence section uses.
+            // Every local answer model lives in its own cache and is listed
+            // by its display name from the same off-main measurement the
+            // intelligence section uses.
             ForEach(QwenAskWeights.allCases, id: \.self) { size in
-                LabeledContent("Answer model · Qwen3 \(size.rawValue)", value: answerModelBytesText(size))
+                LabeledContent("Answer model · \(size.displayName)", value: answerModelBytesText(size))
             }
             LabeledContent("Free space", value: freeSpaceText)
             LabeledContent("Recording time left", value: storageReport?.estimatedRemainingRecordingText ?? "—")
@@ -5076,7 +5098,7 @@ private struct HootzSettingsView: View {
         return bytes.formatted(.byteCount(style: .file))
     }
 
-    /// Build 37: measured bytes of one Qwen3 size's cache directory, from the
+    /// Build 37: measured bytes of one local answer model's cache directory, from the
     /// off-main snapshot. "—" until the first measurement has landed.
     private func answerModelBytesText(_ size: QwenAskWeights) -> String {
         guard QwenAskSupport.includedInBuild else { return "Not included in this build" }
@@ -5134,7 +5156,7 @@ private struct HootzSettingsView: View {
                 "SpeechTranscriber",
                 value: SpeechTranscriber.isAvailable ? "Available" : "Unavailable"
             )
-            LabeledContent("Qwen3", value: qwenModelAvailability)
+            LabeledContent("Local model", value: qwenModelAvailability)
             // Build 37: the Apple Intelligence availability read is back in
             // Diagnostics, next to the other runtime capability facts.
             LabeledContent("Apple Intelligence", value: appleIntelligenceStatus)

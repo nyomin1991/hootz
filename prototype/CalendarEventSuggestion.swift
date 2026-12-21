@@ -162,6 +162,10 @@ extension CommitmentSpotter {
         guard containsAny(lower, englishEventCues) || containsAny(lower, mandarinEventCues) else {
             return false
         }
+        return canStateScheduledEvent(lower, text: text)
+    }
+
+    static func canStateScheduledEvent(_ lower: String, text: String) -> Bool {
         if containsAny(lower, eventBlockingCues) { return false }
         let trimmed = text.trimmingCharacters(in: .whitespacesAndNewlines)
         if trimmed.hasSuffix("?") || trimmed.hasSuffix("？") { return false }
@@ -204,6 +208,48 @@ extension CommitmentSpotter {
             return true
         }
         return lower.range(of: #"\b[0-9]{1,4}[-/][0-9]{1,2}(?:[-/][0-9]{1,4})?\b"#, options: .regularExpression) != nil
+    }
+
+    /// Re-anchor common spoken English relative days to the recording. The
+    /// system detector interprets them relative to the time of the scan.
+    static func spokenEventDate(
+        _ span: String, recordedAt: Date, calendar: Calendar
+    ) -> (date: Date?, hasTime: Bool) {
+        let detected = detectedDate(in: span, reference: recordedAt, calendar: calendar)
+        let hasTime = detected.map { spanHasTime($0.text) } ?? false
+        let lower = normalized(span)
+        let weekdayNames = [
+            "sunday", "monday", "tuesday", "wednesday", "thursday", "friday", "saturday"
+        ]
+        let relativeWeekday = !containsAny(lower, [
+            "january", "february", "march", "april", "may", "june", "july",
+            "august", "september", "october", "november", "december"
+        ])
+        let dayOffset: Int?
+        if containsAny(lower, ["tomorrow"]) {
+            dayOffset = 1
+        } else if containsAny(lower, ["today", "tonight"]) {
+            dayOffset = 0
+        } else if containsAny(lower, ["yesterday"]) {
+            dayOffset = -1
+        } else if relativeWeekday, let weekday = weekdayNames.firstIndex(where: { containsAny(lower, [$0]) }) {
+            let recordedWeekday = calendar.component(.weekday, from: recordedAt)
+            let daysAhead = (weekday + 1 - recordedWeekday + 7) % 7
+            if containsAny(lower, ["last"]) {
+                dayOffset = daysAhead - 7
+            } else {
+                dayOffset = daysAhead == 0 && containsAny(lower, ["next"]) ? 7 : daysAhead
+            }
+        } else {
+            dayOffset = nil
+        }
+        guard let dayOffset else { return (detected?.date, hasTime) }
+        let day = calendar.date(byAdding: .day, value: dayOffset, to: calendar.startOfDay(for: recordedAt))
+        guard hasTime, let detected, let day else { return (day, false) }
+        let clock = calendar.dateComponents([.hour, .minute, .second], from: detected.date)
+        return (calendar.date(
+            bySettingHour: clock.hour ?? 0, minute: clock.minute ?? 0, second: clock.second ?? 0, of: day
+        ), true)
     }
 
     /// Strictly-future test that respects what the evidence actually said.
@@ -283,15 +329,15 @@ enum EventSuggestionPlanner {
                 result.append(candidate)
             }
         }
-        for stored in existing where stored.confirmed && !used.contains(stored.id) {
+        for stored in existing where (stored.confirmed || stored.dismissed) && !used.contains(stored.id) {
             result.append(stored)
         }
-        return Array(result.prefix(maxItemsWithConfirmed(result)))
-    }
-
-    /// The cap applies to suggestions, never to a founder confirmation.
-    private static func maxItemsWithConfirmed(_ items: [CalendarEventSuggestion]) -> Int {
-        let confirmed = items.filter(\.confirmed).count
-        return max(maximumItems, confirmed)
+        var remaining = max(0, maximumItems - result.filter(\.confirmed).count)
+        return result.filter {
+            if $0.confirmed || $0.dismissed { return true }
+            guard remaining > 0 else { return false }
+            remaining -= 1
+            return true
+        }
     }
 }

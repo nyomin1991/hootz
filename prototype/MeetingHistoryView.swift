@@ -483,8 +483,7 @@ enum PersonRelation: String, Codable, Hashable, Sendable {
     case saidBy
 }
 
-/// One reviewable person suggestion for a meeting. Produced only by an
-/// explicit "Find people" action; every reference cites the transcript
+/// One reviewable person suggestion for a meeting. Every reference cites the transcript
 /// evidence (segment ids) it came from. Derivation rules live in
 /// `PersonReferenceDerivation` (MemoryModels.swift).
 struct PersonReference: Codable, Identifiable, Equatable, Sendable {
@@ -492,6 +491,7 @@ struct PersonReference: Codable, Identifiable, Equatable, Sendable {
     var displayName: String
     var relation: PersonRelation
     var speakerTurnIDs: [String]? = nil
+    var suggestedSpeakerOrdinal: Int? = nil
     var evidenceSegmentIDs: [String]
     var sessionIDs: [UUID]
 }

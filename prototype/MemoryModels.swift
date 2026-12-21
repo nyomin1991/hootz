@@ -172,7 +172,7 @@ enum PersonReferenceDerivation {
     /// and confirmed speaker labels. Pure and deterministic, so a correction
     /// that removes a name's last occurrence drops its reference, while
     /// every surviving reference keeps the same id.
-    static func derive(from meeting: MeetingRecord) -> [PersonReference] {
+    static func derive(from meeting: MeetingRecord, includeMentions: Bool = true) -> [PersonReference] {
         let segments = meeting.chronologicalSegments
         guard !segments.isEmpty else { return [] }
         let timelineIDs = segments.map(\.id)
@@ -184,7 +184,7 @@ enum PersonReferenceDerivation {
         // Mention surfaces from the text only.
         var surface: [String: String] = [:]
         var mentions: [String: [String]] = [:]
-        for segment in segments {
+        for segment in segments where includeMentions {
             for token in nameCandidates(in: segment.text) {
                 let key = token.lowercased()
                 if surface[key] == nil { surface[key] = token }
@@ -252,6 +252,18 @@ enum PersonReferenceDerivation {
         guard !collapsed.isEmpty else { return nil }
         let capped = String(collapsed.prefix(40)).trimmingCharacters(in: .whitespaces)
         return capped.isEmpty ? nil : capped
+    }
+
+    static func citedName(_ name: String, in text: String) -> String? {
+        guard !name.isEmpty else { return nil }
+        if name.unicodeScalars.allSatisfy(\.isASCII) {
+            let escaped = NSRegularExpression.escapedPattern(for: name)
+            let pattern = "(?i)(?<![\\p{L}\\p{N}])\(escaped)(?![\\p{L}\\p{N}])"
+            guard let range = text.range(of: pattern, options: .regularExpression) else { return nil }
+            return String(text[range])
+        }
+        guard let range = text.range(of: name) else { return nil }
+        return String(text[range])
     }
 
     /// Candidate name surfaces in one transcript line, in order. Only
@@ -688,8 +700,20 @@ extension MeetingRecord {
     /// `personReferences` filtered to references whose `evidenceSegmentIDs`
     /// still resolve, and remove an entry when none do — e.g. after a
     /// meeting is deleted, since references never outlive their meeting.
-    func refreshingPersonReferences() -> [PersonReference]? {
-        let references = PersonReferenceDerivation.derive(from: self)
+    func refreshingPersonReferences(afterTranscriptCorrection: Bool = false) -> [PersonReference]? {
+        var references = PersonReferenceDerivation.derive(from: self, includeMentions: false)
+        let namedSpeakers = Set(references.map { $0.displayName.lowercased() })
+        for var suggestion in personReferences ?? [] where suggestion.relation != .saidBy {
+            guard !namedSpeakers.contains(suggestion.displayName.lowercased()) else { continue }
+            suggestion.evidenceSegmentIDs = personReferenceCitations(suggestion).filter {
+                PersonReferenceDerivation.citedName(suggestion.displayName, in: $0.text) != nil
+            }.map(\.id)
+            guard !suggestion.evidenceSegmentIDs.isEmpty else { continue }
+            if afterTranscriptCorrection || suggestion.suggestedSpeakerOrdinal.flatMap({ speakerNames?[$0] }) != nil {
+                suggestion.suggestedSpeakerOrdinal = nil
+            }
+            references.append(suggestion)
+        }
         return references.isEmpty ? nil : references
     }
 

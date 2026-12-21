@@ -13,6 +13,10 @@ on:
         required: true
         default: "41"
         type: string
+      artifact_only:
+        description: "Build a test IPA without creating a GitHub Release"
+        type: boolean
+        default: false
       runner:
         description: "Avrea M5 Max (uses the $12/mo free credit) or GitHub hosted (free, slower)"
         type: choice
@@ -105,6 +109,14 @@ jobs:
             -o "$RUNNER_TEMP/hootz-check-summary"
           "$RUNNER_TEMP/hootz-check-summary"
 
+      - name: Check semantic meeting fixtures and local model metadata
+        run: |
+          bash prototype/run-semantic-qa.sh --self-check
+          xcrun swiftc -parse-as-library prototype/ModelMemoryArbiter.swift \
+            prototype/QwenAskModel.swift prototype/check-qwen.swift \
+            -o "$RUNNER_TEMP/hootz-check-qwen"
+          "$RUNNER_TEMP/hootz-check-qwen"
+
       - name: Check downstream ledger and highlight harnesses
         run: |
           xcrun swiftc -parse-as-library prototype/DownstreamModels.swift \
@@ -186,6 +198,7 @@ jobs:
           if-no-files-found: error
 
       - name: Publish GitHub Release
+        if: ${{ !inputs.artifact_only }}
         uses: softprops/action-gh-release@v2
         with:
           tag_name: build-${{ inputs.build_number }}

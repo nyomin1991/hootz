@@ -244,7 +244,7 @@ struct BetaSearchView: View {
         var thinkingStatus: String {
             switch self {
             case .appleIntelligence: "Answering on-device with Apple Intelligence…"
-            case .qwen3: "Answering on-device with Qwen3…"
+            case .qwen3: "Answering with the local model…"
             }
         }
 
@@ -252,7 +252,7 @@ struct BetaSearchView: View {
         var answerLabel: String {
             switch self {
             case .appleIntelligence: "Apple Intelligence · on-device"
-            case .qwen3: "Qwen3 · saved in chat history"
+            case .qwen3: "Local model · saved in chat history"
             }
         }
 
@@ -260,7 +260,7 @@ struct BetaSearchView: View {
         var excerptFallbackLabel: String {
             switch self {
             case .appleIntelligence: "Grounded excerpts · Apple Intelligence unavailable"
-            case .qwen3: "Grounded excerpts · Qwen3 unavailable"
+            case .qwen3: "Grounded excerpts · local model unavailable"
             }
         }
 
@@ -270,7 +270,7 @@ struct BetaSearchView: View {
             case .appleIntelligence:
                 "Apple Intelligence found insufficient evidence in the matching records to answer this question."
             case .qwen3:
-                "Qwen3 found insufficient evidence in the matching records to answer this question."
+                "The local model found insufficient evidence in the matching records to answer this question."
             }
         }
 

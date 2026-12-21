@@ -30,11 +30,15 @@ import UIKit
 // `accentWash`, `success`, `warning`, `onAccent`, and the `.hootzPanel()`
 // card treatment). The standalone Key-points section, its automatic refresh,
 // and the extractive Transcript-excerpt fallback are gone from this screen —
-// the summarizer owns generating the summary plus tasks, events, and
-// memories for both backends, and without a generated summary the page says
-// so honestly and points to the transcript. Stored key-point data, the
-// model's legacy read paths, and every explicit rescan/review control are
-// kept: nothing is deleted here, and no generation runs on open/reopen.
+// the unified analysis owns generating the summary plus tasks, events,
+// memories, and people for both backends, and without a generated summary the
+// page says so honestly and points to the transcript. Tasks, memories, events,
+// and Find people are standalone explicit actions over that same semantic
+// analysis; the old regex event spotter no longer runs when a meeting opens,
+// so weak pattern matches can never fill the Events section on their own.
+// Stored key-point data, the model's legacy read paths, and every explicit
+// review control are kept: nothing is deleted here, and no generation runs on
+// open/reopen.
 //
 // Build 37 wires the manual summarize action for durable phone debugging:
 // while the run is active it shows the worker's real chunk counts (X of Y),
@@ -85,6 +89,12 @@ struct BetaMeetingView: View {
     /// per-call notice (the store's shared status line is never touched).
     @State private var extractingFacts = false
     @State private var factsNotice: String?
+    /// Semantic dated-event extraction from this meeting: the explicit action
+    /// over the same unified analysis as Summarize. Its outcome is a per-call
+    /// notice and it has its own running state (the store's shared status line
+    /// is never touched).
+    @State private var findingEvents = false
+    @State private var eventsNotice: String?
     // Speaker naming and person suggestions are explicit actions only; both
     // report through their own notice instead of the shared status line.
     @State private var namingSpeaker: Int?
@@ -118,18 +128,6 @@ struct BetaMeetingView: View {
     // Reconciled downstream occurrences cited to this meeting, shown as a
     // compact "Decisions & changes" readout in the Summary area when present.
     @State private var downstreamOccurrences: [DownstreamOccurrence] = []
-
-    /// DEBUG-only profiling hook: `--hootz-profile-skip-meeting-analysis`
-    /// skips the automatic event-suggestion `.task` refresh so a profile
-    /// measures the meeting reader itself. Manual rescans still run.
-    private static let runsAutomaticMeetingAnalysis: Bool = {
-        #if DEBUG
-        return !ProcessInfo.processInfo.arguments
-            .contains("--hootz-profile-skip-meeting-analysis")
-        #else
-        return true
-        #endif
-    }()
 
     /// Slightly smaller than the title used to be, but still a title style so
     /// Dynamic Type keeps scaling it.
@@ -180,27 +178,13 @@ struct BetaMeetingView: View {
                 .listSectionSpacing(16)
                 .scrollContentBackground(.hidden)
                 .background(PopiStyle.canvas)
-                // M7: deterministic event suggestions are cheap and pure, so a
-                // meeting with no stored suggestions, no current summary, and
-                // no running analysis is scanned when it opens or its
-                // transcript revision changes. Idempotent — an unchanged scan
-                // writes nothing, and a founder's confirmation/dismissal
-                // survives. The unified summarizer writes events for both
-                // backends, so the automatic legacy spotter is skipped while
-                // any stored suggestions exist, a generated summary exists, or
-                // an analysis is in flight: re-running it over unconfirmed
-                // unified results could overwrite them. Explicit "Scan again
-                // for events" remains the on-demand path. (The former
-                // automatic key-point refresh is gone with the standalone
-                // surface: generation is owned by the summarizer, never by
-                // opening this screen.)
-                .task(id: meeting.transcriptRevision ?? 0) {
-                    guard Self.runsAutomaticMeetingAnalysis else { return }
-                    guard !summarizing, !ManualSummaryRunGate.isRunning else { return }
-                    guard meeting.displaySummary == nil else { return }
-                    guard (meeting.calendarEventSuggestions ?? []).isEmpty else { return }
-                    _ = await probe.refreshCalendarEventSuggestions(for: meetingID)
-                }
+                // Opening a meeting never generates anything: the old
+                // automatic regex event pass is gone, so weak pattern matches
+                // cannot fill Events on their own. Events (like Tasks,
+                // Memories, and Find people) are extracted only by the
+                // explicit semantic actions below, over the same unified
+                // analysis Summarize uses.
+                //
                 // Build 37: load the durable last-run summarize diagnostic.
                 // The UserDefaults checkpoint survives crashes and
                 // relaunches; a run on this screen (live or finished)
@@ -902,8 +886,8 @@ struct BetaMeetingView: View {
     /// Hootz 2.0 gives the takeaways their own document mode: a generated
     /// summary sits on a paper panel with a leading accent rule, and the
     /// generate action is the page's one prominent indigo button. The copy
-    /// makes clear that Summarize also finds tasks, events, and memories. A
-    /// failed run leaves the honest empty panel exactly where it was.
+    /// makes clear that Summarize also finds tasks, events, memories, and
+    /// people. A failed run leaves the honest empty panel exactly where it was.
     private func passageSection(for meeting: MeetingRecord, scroll: ScrollViewProxy) -> some View {
         Section {
             if let summary = meeting.displaySummary {
@@ -928,7 +912,7 @@ struct BetaMeetingView: View {
                     Text("No summary yet.")
                         .font(.body.weight(.semibold))
                         .foregroundStyle(PopiStyle.ink)
-                    Text("Summarize this meeting to generate a summary and find tasks, events, and memories. The transcript is below.")
+                    Text("Summarize this meeting to generate a summary and find tasks, events, memories, and people. The transcript is below.")
                         .font(.footnote)
                         .foregroundStyle(PopiStyle.secondaryInk)
                         .fixedSize(horizontal: false, vertical: true)
@@ -975,9 +959,9 @@ struct BetaMeetingView: View {
                 }
                 .buttonStyle(.borderedProminent)
                 .tint(PopiStyle.jade)
-                .disabled(summarizing || probe.recording)
+                .disabled(summarizing || standaloneAnalysisRunning || probe.recording)
                 .meetingRow(top: 8, bottom: 2)
-                Text("Summarize also finds tasks, events, and memories from the transcript.")
+                Text("Summarize also finds tasks, events, memories, and people from the transcript.")
                     .font(.footnote)
                     .foregroundStyle(PopiStyle.secondaryInk)
                     .fixedSize(horizontal: false, vertical: true)
@@ -1121,6 +1105,14 @@ struct BetaMeetingView: View {
         return ordered[lineNumber - 1].id
     }
 
+    /// True while any standalone extraction (tasks, memories, events, or
+    /// people) is running on this screen. They share the one on-device
+    /// analysis path with Summarize, so the two never run over the same
+    /// meeting at once from this screen.
+    private var standaloneAnalysisRunning: Bool {
+        proposingItems || extractingFacts || findingEvents || findingPeople
+    }
+
     private func generateSummary() {
         // Safe re-entry: `summarizing` guards this screen, and the
         // process-wide gate guards every instance of it. A run keeps going
@@ -1128,6 +1120,10 @@ struct BetaMeetingView: View {
         // so a fresh screen must not start a second concurrent pass over
         // the same store, and rapid taps can never queue two runs.
         guard !summarizing else { return }
+        if standaloneAnalysisRunning {
+            summaryNotice = "An extraction is already running for this meeting. Try again when it finishes."
+            return
+        }
         if ManualSummaryRunGate.isRunning {
             summaryNotice = "A summarize run from another screen is still in progress."
             return
@@ -1659,7 +1655,7 @@ struct BetaMeetingView: View {
                 }
                 .foregroundStyle(PopiStyle.jade)
                 .buttonStyle(.borderless)
-                .disabled(proposingItems || probe.recording)
+                .disabled(proposingItems || summarizing || probe.recording)
                 .meetingRow()
             }
             if let itemNotice {
@@ -1807,24 +1803,38 @@ struct BetaMeetingView: View {
 
     private func proposeItems() {
         guard !proposingItems else { return }
+        if summarizing || ManualSummaryRunGate.isRunning {
+            itemNotice = "A summary run is in progress. Try again when it finishes."
+            return
+        }
         itemNotice = nil
         proposingItems = true
         Task { @MainActor in
             defer { proposingItems = false }
-            // proposeActionItems reports through this return value, never
-            // the shared status line; nil means verified items were saved.
-            itemNotice = await probe.proposeActionItems(meetingID)
+            // Standalone semantic extraction over the same unified analysis as
+            // Summarize. The call reports through its return value, never the
+            // shared status line: nil means verified items were saved, and
+            // any other value is the per-call notice to show as-is.
+            let notice = await probe.analyzeMeeting(meetingID, outputs: .actionItems)
+            if let notice {
+                itemNotice = notice
+            } else {
+                let count = (probe.meetings.first(where: { $0.id == meetingID })?.actionItems ?? []).count
+                itemNotice = count == 0
+                    ? "No task suggestions were saved."
+                    : "\(count) task suggestion\(count == 1 ? "" : "s") from cited lines."
+            }
         }
     }
 
     // MARK: - Calendar events (M7)
 
-    /// Reviewable dated-event suggestions: model output from the unified
-    /// summarizer and stored legacy spotter suggestions alike. The automatic
-    /// scan above only runs when nothing is stored (it must never overwrite
-    /// unconfirmed model output); the explicit button here stays the on-demand
-    /// rescan. Confirmation is a local decision only: no calendar write
-    /// happens in this build.
+    /// Reviewable dated-event suggestions from the semantic unified analysis.
+    /// Nothing scans for events when the meeting opens: the regex spotter no
+    /// longer runs on its own, so only this explicit action (or Summarize)
+    /// produces suggestions, with its own running state and per-call notice.
+    /// Confirmation is a local decision only: no calendar write happens in
+    /// this build.
     private func eventsSection(
         for meeting: MeetingRecord,
         lookup: MeetingReadLookup,
@@ -1834,15 +1844,12 @@ struct BetaMeetingView: View {
         return Section {
             if meeting.hasTranscriptText {
                 Button {
-                    Task {
-                        _ = await probe.refreshCalendarEventSuggestions(
-                            for: meetingID,
-                            force: true
-                        )
-                    }
+                    findEvents()
                 } label: {
                     Label(
-                        suggestions.isEmpty ? "Find dated events" : "Scan again for events",
+                        findingEvents
+                            ? "Finding…"
+                            : (suggestions.isEmpty ? "Find events" : "Find events again"),
                         systemImage: "calendar.badge.plus"
                     )
                     .font(.subheadline.weight(.semibold))
@@ -1851,11 +1858,28 @@ struct BetaMeetingView: View {
                 }
                 .foregroundStyle(PopiStyle.jade)
                 .buttonStyle(.borderless)
-                .disabled(probe.recording)
+                .disabled(findingEvents || summarizing || probe.recording)
                 .meetingRow()
             }
+            if findingEvents {
+                HStack(spacing: 8) {
+                    ProgressView()
+                    Text("Finding dated events in the transcript…")
+                        .font(.footnote)
+                        .foregroundStyle(PopiStyle.secondaryInk)
+                        .fixedSize(horizontal: false, vertical: true)
+                }
+                .meetingRow()
+            }
+            if let eventsNotice {
+                Text(eventsNotice)
+                    .font(.footnote)
+                    .foregroundStyle(PopiStyle.secondaryInk)
+                    .fixedSize(horizontal: false, vertical: true)
+                    .meetingRow()
+            }
             if suggestions.isEmpty {
-                Text("No dated events found.")
+                Text("No dated events found yet.")
                     .font(.footnote)
                     .foregroundStyle(PopiStyle.secondaryInk)
                     .fixedSize(horizontal: false, vertical: true)
@@ -1960,6 +1984,34 @@ struct BetaMeetingView: View {
         return "When: \(suggestion.dateText) · \(day) · time not stated"
     }
 
+    /// Explicit semantic event extraction: one unified-analysis pass asking
+    /// only for dated events. `findingEvents` drives the running UI; the
+    /// per-call notice reports the outcome (the store's shared status line is
+    /// never touched). Confirmed and dismissed suggestions survive through
+    /// the store's own merge when the result is saved.
+    private func findEvents() {
+        guard !findingEvents else { return }
+        if summarizing || ManualSummaryRunGate.isRunning {
+            eventsNotice = "A summary run is in progress. Try again when it finishes."
+            return
+        }
+        eventsNotice = nil
+        findingEvents = true
+        Task { @MainActor in
+            defer { findingEvents = false }
+            let notice = await probe.analyzeMeeting(meetingID, outputs: .events)
+            if let notice {
+                eventsNotice = notice
+            } else {
+                let count = probe.meetings.first(where: { $0.id == meetingID })?
+                    .visibleEventSuggestions.count ?? 0
+                eventsNotice = count == 0
+                    ? "No dated events were found in this meeting."
+                    : "\(count) event suggestion\(count == 1 ? "" : "s") from cited lines. Confirm saves one in Hootz; nothing is added to Calendar."
+            }
+        }
+    }
+
     // MARK: - Memories
 
     /// The memory facts this meeting evidences (Build 23). Extraction is an
@@ -1990,7 +2042,7 @@ struct BetaMeetingView: View {
                 }
                 .foregroundStyle(PopiStyle.jade)
                 .buttonStyle(.borderless)
-                .disabled(extractingFacts || probe.recording)
+                .disabled(extractingFacts || summarizing || probe.recording)
                 .meetingRow()
             }
             if let factsNotice {
@@ -2060,13 +2112,31 @@ struct BetaMeetingView: View {
 
     private func readMemories() {
         guard !extractingFacts else { return }
+        if summarizing || ManualSummaryRunGate.isRunning {
+            factsNotice = "A summary run is in progress. Try again when it finishes."
+            return
+        }
         factsNotice = nil
+        let link = MemoryLink(kind: .meeting, id: meetingID)
+        let before = Set(probe.facts.filter { $0.source?.link == link }.map(\.id))
         extractingFacts = true
         Task { @MainActor in
             defer { extractingFacts = false }
-            // The entry point reports through this return value, never the
-            // shared status line.
-            factsNotice = await probe.extractFacts(meetingID)
+            // Standalone semantic extraction over the same unified analysis
+            // as Summarize. The call reports through its return value, never
+            // the shared status line: nil means new memories were saved, and
+            // any other value is the per-call notice to show as-is.
+            let notice = await probe.analyzeMeeting(meetingID, outputs: .facts)
+            if let notice {
+                factsNotice = notice
+            } else {
+                let added = probe.facts.filter {
+                    $0.source?.link == link && !before.contains($0.id)
+                }.count
+                factsNotice = added == 0
+                    ? "No new memories were added."
+                    : "Added \(added) \(added == 1 ? "memory" : "memories") to review."
+            }
         }
     }
 
@@ -2129,7 +2199,7 @@ struct BetaMeetingView: View {
                 }
                 .foregroundStyle(PopiStyle.jade)
                 .buttonStyle(.borderless)
-                .disabled(findingPeople || probe.recording)
+                .disabled(findingPeople || summarizing || probe.recording)
                 .meetingRow()
             }
             if let peopleNotice {
@@ -2198,8 +2268,11 @@ struct BetaMeetingView: View {
     }
 
     /// One person reference as a paper card: the stored display name and
-    /// relation, named-turn count, and up to three source anchors to the
-    /// exact cited lines (with a count when more exist).
+    /// relation (or, for a semantic suggestion tied to an anonymous speaker
+    /// turn, "Possibly Speaker N"), named-turn count, and up to three source
+    /// anchors to the exact cited lines (with a count when more exist).
+    /// Showing the possible speaker never renames anything: the transcript
+    /// keeps its anonymous label until the founder names it.
     private func personRow(
         _ reference: PersonReference,
         in meeting: MeetingRecord,
@@ -2213,7 +2286,7 @@ struct BetaMeetingView: View {
                     .font(.subheadline.weight(.semibold))
                     .foregroundStyle(PopiStyle.ink)
                 Spacer(minLength: 8)
-                Text(relationTitle(reference.relation))
+                Text(personRelationTitle(reference))
                     .font(.caption)
                     .foregroundStyle(PopiStyle.secondaryInk)
             }
@@ -2235,6 +2308,17 @@ struct BetaMeetingView: View {
         .meetingRow()
     }
 
+    /// A semantic suggestion tied to an anonymous speaker turn says
+    /// "Possibly Speaker N" (the ordinal is the stored anonymous speaker
+    /// label, never a rename). Everything else keeps the legacy relation
+    /// wording.
+    private func personRelationTitle(_ reference: PersonReference) -> String {
+        if let ordinal = reference.suggestedSpeakerOrdinal {
+            return "Possibly Speaker \(ordinal)"
+        }
+        return relationTitle(reference.relation)
+    }
+
     private func relationTitle(_ relation: PersonRelation) -> String {
         switch relation {
         case .mentioned: return "Mentioned in speech"
@@ -2243,16 +2327,29 @@ struct BetaMeetingView: View {
         }
     }
 
+    /// Explicit semantic people extraction over the same unified analysis as
+    /// Summarize. Reports through `peopleNotice`; nothing is linked or
+    /// renamed automatically — the founder reviews each suggestion.
     private func findPeople() {
         guard !findingPeople else { return }
+        if summarizing || ManualSummaryRunGate.isRunning {
+            peopleNotice = "A summary run is in progress. Try again when it finishes."
+            return
+        }
         peopleNotice = nil
         findingPeople = true
-        defer { findingPeople = false }
-        perform {
-            let count = try probe.findPeople(meetingID: meetingID)
-            peopleNotice = count == 0
-                ? "No person names were found in this transcript text."
-                : "\(count) suggestion\(count == 1 ? "" : "s") from cited lines. Review only — nothing is linked yet."
+        Task { @MainActor in
+            defer { findingPeople = false }
+            let notice = await probe.analyzeMeeting(meetingID, outputs: .people)
+            if let notice {
+                peopleNotice = notice
+            } else {
+                let count = (probe.meetings.first(where: { $0.id == meetingID })?
+                    .personReferences ?? []).count
+                peopleNotice = count == 0
+                    ? "No people were found in this transcript."
+                    : "\(count) suggestion\(count == 1 ? "" : "s") from cited lines. Review only — nothing is linked yet."
+            }
         }
     }
 

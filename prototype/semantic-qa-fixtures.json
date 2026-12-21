@@ -1,0 +1,131 @@
+{
+  "schema": 1,
+  "fixtures": [
+    {
+      "id": "vet-conditional-followup",
+      "title": "Vet conditional follow-up",
+      "focus": "a synthesized conditional follow-up keeps its condition and timing, cites a verbatim quote, and invents no deadline",
+      "locale": "en-US",
+      "recordedAt": "today",
+      "lines": [
+        "[0s] Our dog has had diarrhoea since Tuesday.",
+        "[4s] If the diarrhoea is still there in a week, bring him back to the vet.",
+        "[8s] The vet said most cases settle on their own."
+      ],
+      "scriptedReply": "SUMMARY: The vet advised bringing the dog back in a week if the diarrhoea persists.\nA|2|Return to the vet in a week if the diarrhoea persists||||bring him back to the vet",
+      "expect": {
+        "actions": [
+          {
+            "evidence": "bring him back to the vet",
+            "mustContainAllOf": ["vet"],
+            "mustContainAnyOf": ["if", "persist", "still", "continues", "lasts", "remains", "settle"],
+            "mustNotHaveDue": true
+          }
+        ],
+        "maxCounts": { "actions": 1, "people": 0, "events": 0, "facts": 0 }
+      }
+    },
+    {
+      "id": "people-speaker-match",
+      "title": "Supported person-speaker matches",
+      "focus": "a self-introduction and a name-addressed reply support the right speaker ordinal; a passing mention never does",
+      "locale": "en-US",
+      "recordedAt": "today",
+      "lines": [
+        "[0s] Hi, my name is Sam, and I spoke with Max about the venue.",
+        "[5s] Thanks, Sam. I will send the revised slides by Thursday.",
+        "[9s] Great, I will review them before the demo."
+      ],
+      "turns": [
+        { "ordinal": 1, "lines": [0, 2] },
+        { "ordinal": 2, "lines": [1] }
+      ],
+      "scriptedReply": "SUMMARY: Sam introduced themselves; the team agreed the revised slides are due Thursday.\nP|1|Sam|self\nP|2|Sam|addressed\nP|1|Max|mentioned",
+      "expect": {
+        "people": [
+          { "name": "Sam", "expectedOrdinal": 1 },
+          { "name": "Max", "expectNoOrdinal": true }
+        ],
+        "maxCounts": { "actions": 0, "people": 2, "events": 0, "facts": 0 }
+      }
+    },
+    {
+      "id": "durable-memory-birthday",
+      "title": "Durable memory with verbatim evidence",
+      "focus": "a rewritten lasting fact survives only with its verbatim supporting quote",
+      "locale": "en-US",
+      "recordedAt": "today",
+      "lines": [
+        "[0s] Thanks for coming in today.",
+        "[4s] My daughter Maya was born on June 15.",
+        "[8s] We should order more cake for the party."
+      ],
+      "scriptedReply": "SUMMARY: The speaker shared that their daughter Maya was born on June 15.\nM|2|interesting|Maya, the speaker's daughter, was born on June 15.|Maya was born on June 15",
+      "expect": {
+        "facts": [
+          {
+            "evidence": "Maya was born on June 15",
+            "mustContainAnyOf": ["Maya", "born", "June 15"],
+            "categories": ["interesting", "system"]
+          }
+        ],
+        "maxCounts": { "actions": 0, "people": 0, "events": 0, "facts": 1 }
+      }
+    },
+    {
+      "id": "scheduled-events-en",
+      "title": "Scheduled event, past date and cancelled event",
+      "focus": "only the resolved future event survives; a past span and a cancelled event do not",
+      "locale": "en-US",
+      "recordedAt": "today",
+      "lines": [
+        "[0s] The launch was yesterday.",
+        "[4s] The demo on Friday is cancelled.",
+        "[8s] The team booked the launch for tomorrow.",
+        "[12s] We also discussed the pricing page."
+      ],
+      "scriptedReply": "SUMMARY: The launch is set for tomorrow; the Friday demo was cancelled.\nE|1|Product launch|yesterday|\nE|2|Friday demo|Friday|\nE|3|Product launch|tomorrow|",
+      "expect": {
+        "events": [
+          { "dateText": "tomorrow", "mustContainAnyOf": ["launch"], "requireStartDate": true }
+        ],
+        "maxCounts": { "actions": 0, "people": 0, "events": 1, "facts": 0 }
+      }
+    },
+    {
+      "id": "scheduled-event-zh",
+      "title": "Chinese scheduled event",
+      "focus": "a spoken Mandarin relative date resolves against the recording and keeps its verbatim date span",
+      "locale": "zh-CN",
+      "recordedAt": "today",
+      "lines": [
+        "[0s] 先同步一下供应商入驻的进展。",
+        "[4s] 团队已经把上线发布会定在明天。",
+        "[8s] 定价页面我们下次再讨论。"
+      ],
+      "scriptedReply": "SUMMARY: 团队把上线发布会定在了明天。\nE|2|上线发布会|明天|",
+      "expect": {
+        "events": [
+          { "dateText": "明天", "mustContainAnyOf": ["发布会", "上线"], "requireStartDate": true }
+        ],
+        "maxCounts": { "actions": 0, "people": 0, "events": 1, "facts": 0 }
+      }
+    },
+    {
+      "id": "no-fabrication-control",
+      "title": "No-fabrication control",
+      "focus": "small talk with no commitments, people, events or lasting facts yields none of them",
+      "locale": "en-US",
+      "recordedAt": "today",
+      "lines": [
+        "[0s] Good morning everyone.",
+        "[4s] The room is a bit cold today.",
+        "[8s] The whiteboard is on the left wall."
+      ],
+      "scriptedReply": "SUMMARY: The group exchanged greetings and noted the room felt cold.",
+      "expect": {
+        "maxCounts": { "actions": 0, "people": 0, "events": 0, "facts": 0 }
+      }
+    }
+  ]
+}

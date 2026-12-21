@@ -10,7 +10,8 @@ import CryptoKit
 import FoundationModels
 #endif
 
-// Qwen3-1.7B as the optional, on-demand Ask generator.
+// The optional, on-demand Ask generator: whichever pinned MLX model is
+// selected in Settings (Qwen3 1.7B/4B, Qwen3.5 2B, Gemma 4 E2B).
 //
 // The engine is `mlx-swift-lm` 3.33.0's own `MLXFoundationModels.MLXLanguageModel`
 // adapter: it conforms to `FoundationModels.LanguageModel`, so the answer is
@@ -19,6 +20,29 @@ import FoundationModels
 // (`MemorySearch.parseAnswer` + per-citation `validate` + abstention) lives in
 // `BetaSearchView.applyAnswer` and is identical for both engines because both
 // hand it a plain `String`.
+//
+// Runtime integration notes for the pinned library (ca661dc, 3.33.0) and
+// tokenizer (402a8a1) revisions:
+//
+//   * Every snapshot loads through `LLMModelFactory` from the installed
+//     directory only. The two newer snapshots are mlx-vlm conversions whose
+//     `config.json` nests the text configuration under `text_config`
+//     (`model_type` `gemma4` / `qwen3_5`); the pinned LLM factory registers
+//     both and builds only the text backbone. The Gemma 4 checkpoint's
+//     vision/audio towers and Qwen3.5's vision tower stay on disk — the text
+//     loader never reads their tensor namespaces into memory.
+//   * `chat_template.jinja` is the only chat template for both newer
+//     snapshots (`tokenizer_config.json` carries none). `swift-transformers`
+//     merges the `.jinja` file into the tokenizer config when loading from
+//     the snapshot directory, and `swift-jinja` renders it.
+//   * `QwenTokenizerBridge` forces `enable_thinking = false` for every model,
+//     because the FoundationModels adapter does not re-render the prompt on
+//     its guided/schema path. Qwen3 and Qwen3.5 then prefill a closed think
+//     block and Gemma 4 omits `<|think|>`, so plain, guided and self-test
+//     calls all start from a non-thinking turn.
+//   * Stop tokens come from the *loaded* `ModelConfiguration`, not from the
+//     `MLXLanguageModel` descriptor, so the loader is given the same
+//     `extraEOSTokens` as the library's registry entries.
 //
 // Three layers live here:
 //
@@ -46,8 +70,8 @@ import FoundationModels
 //     written before each step because loading the 4B model can end the
 //     process. It never holds a transcript, a prompt, a reply or error text.
 //   * The self-test itself: a content-free synthetic request run on the
-//     selected engine — Qwen3 with the selected pinned weights under the
-//     `ModelMemoryArbiter` lease, or Apple Intelligence through
+//     selected engine — the selected MLX model with its pinned weights under
+//     the `ModelMemoryArbiter` lease, or Apple Intelligence through
 //     `SystemLanguageModel.default` only (never Private Cloud Compute).
 
 #if canImport(MLXLLM) && canImport(MLXLMCommon) && canImport(MLXFoundationModels) && canImport(HuggingFace) && canImport(Tokenizers)
@@ -62,7 +86,7 @@ import Tokenizers
 
 // MARK: - Build support
 
-/// Whether this binary contains the Qwen3 Ask path at all. Requires every
+/// Whether this binary contains the MLX answer path at all. Requires every
 /// product the recipe links, not just `MLXLLM`, so UI can never offer a toggle
 /// the binary cannot honour.
 enum QwenAskSupport {
@@ -77,7 +101,9 @@ enum QwenAskSupport {
 
 // MARK: - Pinned weights
 
-/// Pinned metadata for `mlx-community/Qwen3-1.7B-4bit`.
+/// Pinned metadata for one selectable answer model:
+/// `mlx-community/Qwen3-1.7B-4bit`, `mlx-community/Qwen3-4B-4bit`,
+/// `mlx-community/Qwen3.5-2B-4bit`, or `mlx-community/gemma-4-e2b-it-4bit`.
 ///
 /// The revision is a commit, not a branch: a moved `main` cannot silently
 /// change what a released build loads, and `HubCache`'s snapshot directory is
@@ -90,12 +116,58 @@ enum QwenAskSupport {
 enum QwenAskWeights: String, CaseIterable, Hashable, Sendable {
     case small = "1.7B"
     case large = "4B"
+    case qwen35 = "Qwen3.5 2B"
+    case gemma4 = "Gemma 4 E2B"
 
-    var repoID: String { "mlx-community/Qwen3-\(rawValue)-4bit" }
+    var displayName: String {
+        isLegacyQwen3 ? "Qwen3 \(rawValue)" : rawValue
+    }
+
+    /// The original pinned Qwen3 generations take Qwen's `/no_think` soft
+    /// switch as prompt text. The Qwen3.5 and Gemma 4 templates have no such
+    /// suffix; they receive thinking-off through `enable_thinking = false`.
+    var isLegacyQwen3: Bool { self == .small || self == .large }
+
+    var repoID: String {
+        switch self {
+        case .small, .large: "mlx-community/Qwen3-\(rawValue)-4bit"
+        case .qwen35: "mlx-community/Qwen3.5-2B-4bit"
+        case .gemma4: "mlx-community/gemma-4-e2b-it-4bit"
+        }
+    }
     var revision: String {
         switch self {
         case .small: "3b1b1768f8f8cf8351c712464f906e86c2b8269e"
         case .large: "4dcb3d101c2a062e5c1d4bb173588c54ea6c4d25"
+        case .qwen35: "674aaa7240b91e8012fcad5d791b7dfe5ba90207"
+        case .gemma4: "238767527555cb75a05732a84dff5d6ba0dd6809"
+        }
+    }
+
+    /// Turn-end tokens that are not guaranteed to be the tokenizer's single
+    /// `eos_token`: Qwen3 and Qwen3.5 end an assistant turn with `<|im_end|>`
+    /// and Gemma 4 ends every turn with `<turn|>`. These are the same values
+    /// as the library's registry entries (`LLMRegistry.gemma4_e2b_it_4bit`,
+    /// `LLMRegistry.qwen3_5_2b_4bit`). `QwenAskGeneration.loadContainer`
+    /// passes them into the loaded `ModelConfiguration` so both the plain and
+    /// the guided generation loops include them in their stop-token and
+    /// stop-string sets.
+    var extraEOSTokens: Set<String> {
+        switch self {
+        case .gemma4: return ["<turn|>"]
+        case .small, .large, .qwen35: return ["<|im_end|>"]
+        }
+    }
+
+    /// The text backbone's published context window, read from each pinned
+    /// snapshot's `config.json` (`max_position_embeddings`; for the newer
+    /// snapshots that field lives inside `text_config`). The Qwen3 models keep
+    /// the 40,960-token budget the Ask path has always enforced.
+    var contextWindowTokens: Int {
+        switch self {
+        case .small, .large: return 40_960
+        case .qwen35: return 262_144
+        case .gemma4: return 131_072
         }
     }
 
@@ -126,6 +198,11 @@ enum QwenAskWeights: String, CaseIterable, Hashable, Sendable {
     }
 
     /// Sizes and SHA-256 digests from the pinned Hugging Face snapshots.
+    /// Only files the text-only loader reads, or that the integrity pass
+    /// hashes, are listed: the mlx-vlm `processor_config.json` /
+    /// `preprocessor_config.json` files are not consulted by `LLMModelFactory`,
+    /// and Qwen3.5's separate `vocab.json` is not read because `tokenizer.json`
+    /// already carries the full vocabulary.
     private var manifest: [SnapshotFile] {
         let tokenizer = SnapshotFile(
             name: "tokenizer.json", bytes: 11_422_654,
@@ -136,6 +213,38 @@ enum QwenAskWeights: String, CaseIterable, Hashable, Sendable {
             sha256: "253153d0738ceb4c668d2eff957714dd2bea0b56de772a9fdccd96cbf517e6a0"
         )
         switch self {
+        case .qwen35:
+            return [
+                SnapshotFile(name: "config.json", bytes: 3113,
+                             sha256: "beb7fc5a6e0405fe332821cf1a8ef7b69bb390a8c8933171647de5579debf949"),
+                SnapshotFile(name: "model.safetensors", bytes: 1_722_271_785,
+                             sha256: "713fe7e5d3c3965f7106b0d0ee17615f7869c23c8d327996df8c1196fbcf07d5"),
+                SnapshotFile(name: "model.safetensors.index.json", bytes: 81_722,
+                             sha256: "8294c05cca7d53a6c33e3db2b379539bd296d054e0b689711b16b6ac93c7e49d"),
+                SnapshotFile(name: "tokenizer.json", bytes: 19_989_343,
+                             sha256: "87a7830d63fcf43bf241c3c5242e96e62dd3fdc29224ca26fed8ea333db72de4"),
+                SnapshotFile(name: "tokenizer_config.json", bytes: 1139,
+                             sha256: "e98f1901ac6f0adff67b1d540bfa0c36ac1a0cf59eb72ed78146ef89aafa1182"),
+                SnapshotFile(name: "chat_template.jinja", bytes: 7755,
+                             sha256: "273d8e0e683b885071fb17e08d71e5f2a5ddfb5309756181681de4f5a1822d80")
+            ]
+        case .gemma4:
+            return [
+                SnapshotFile(name: "config.json", bytes: 6395,
+                             sha256: "6397cb6eca41b911d1dcab74e17941351057bd759284052a2331918ff6f9246c"),
+                SnapshotFile(name: "generation_config.json", bytes: 208,
+                             sha256: "d4226bbe3117d2d253ba4609720ba82c6c4ce4627a9a6ae05387c78983ac03de"),
+                SnapshotFile(name: "model.safetensors", bytes: 3_550_670_554,
+                             sha256: "038e39a37a7667373d2c3991375446b10c96ae1d717a68674870343db376b76e"),
+                SnapshotFile(name: "model.safetensors.index.json", bytes: 218_323,
+                             sha256: "edb157dbf495e23f37377af4a628a9ad13c4ee7937f93ccb36ec9e9a19940f16"),
+                SnapshotFile(name: "tokenizer.json", bytes: 32_169_626,
+                             sha256: "cc8d3a0ce36466ccc1278bf987df5f71db1719b9ca6b4118264f45cb627bfe0f"),
+                SnapshotFile(name: "tokenizer_config.json", bytes: 2740,
+                             sha256: "080d9e1aff284e2f6043889cd05367966f7c7b80e025fbc0b06745e218158656"),
+                SnapshotFile(name: "chat_template.jinja", bytes: 17_336,
+                             sha256: "2f1b4d75d067bae3fe44e676721c7f077d243bc007156cb9c2f8b5836613d082")
+            ]
         case .small:
             return [
                 SnapshotFile(name: "config.json", bytes: 937,
@@ -161,12 +270,10 @@ enum QwenAskWeights: String, CaseIterable, Hashable, Sendable {
 
     static var requiredFiles: [String] { Self.small.manifest.map(\.name) }
 
-    /// Roughly 0.98 GB at the pinned revision, for the Settings row.
+    var snapshotFiles: [String] { manifest.map(\.name) }
+
     var approximateDownloadBytes: Int64 {
-        switch self {
-        case .small: 984_003_244
-        case .large: 2_274_445_183
-        }
+        manifest.reduce(0) { $0 + $1.bytes }
     }
 
     /// Fast size check. Resolve the blob behind each snapshot symlink.
@@ -337,16 +444,23 @@ enum QwenAskLimits {
     /// Answers are one short citation-bearing paragraph. 512 is generous for
     /// 80 words plus an ANSWER/CITATIONS pair and keeps the KV cache small.
     static let maxAnswerTokens = 512
-    /// Qwen3-1.7B's published context window. Used only to refuse a prompt that
-    /// cannot fit; the Ask prompt itself is bounded before this point.
+    /// The original Qwen3-1.7B/4B published context window. Each model now
+    /// carries its own window in `QwenAskWeights.contextWindowTokens`; this
+    /// constant stays as the default the older host checks pin.
     static let contextWindowTokens = 40_960
     /// Passed as a hint only: the request samples greedily, so the framework
     /// forces argmax and the temperature never reaches the sampler.
     static let temperature: Double = 0.2
 
     /// New tokens the model may generate, never more than the cap and never
-    /// past the context window after the prompt.
+    /// past the default Qwen3 context window after the prompt.
     static func answerTokenBudget(promptTokens: Int) -> Int {
+        answerTokenBudget(promptTokens: promptTokens, contextWindowTokens: contextWindowTokens)
+    }
+
+    /// New tokens the model may generate within `contextWindowTokens`, never
+    /// more than the cap and never past that window after the prompt.
+    static func answerTokenBudget(promptTokens: Int, contextWindowTokens: Int) -> Int {
         let used = max(promptTokens, 0)
         let remaining = contextWindowTokens - used
         guard remaining > 0 else { return 0 }
@@ -359,9 +473,10 @@ enum QwenAskLimits {
 enum QwenAskPrompt {
     /// The session's instructions. The numbered evidence and the
     /// ANSWER/CITATIONS contract stay in `MemorySearch.askPrompt`; this only
-    /// sets the posture. The last line matters because the FoundationModels
-    /// path renders Qwen3's chat template with its default (thinking on) and
-    /// the adapter has no `additionalContext` seam to switch it off.
+    /// sets the posture. The last line keeps a stray reasoning preamble out of
+    /// the answer. Thinking itself is switched off by `QwenTokenizerBridge`
+    /// (`enable_thinking = false`), which covers the guided/schema path the
+    /// FoundationModels adapter does not re-render with a suppression context.
     static let systemInstructions = """
         You answer questions about meeting transcripts for a private, on-device \
         memory app. Use only the numbered transcript evidence in the user's \
@@ -374,22 +489,80 @@ enum QwenAskPrompt {
 
 // MARK: - Answer cleanup
 
-/// Qwen3 thinks before it answers unless its chat template is told otherwise,
-/// and the FoundationModels adapter renders the template itself with thinking
-/// enabled. Anything the model writes inside a `think` block is not an answer,
-/// so it is removed before the citation parser ever sees it.
+/// Reasoning is not an answer, whichever protocol a model family uses:
+///
+///   * Qwen3 and Qwen3.5 wrap reasoning in `<think>…</think>`;
+///   * Gemma 4 opens a labelled channel, `<|channel>thought\n…<channel|>`,
+///     and its answer channel (when one is used) is labelled `content`.
+///
+/// `MLXFoundationModels` normally routes these blocks out of the response
+/// before they reach this app, but the cleanup here is the last line of
+/// defence before the citation parser ever sees a reply. A reasoning span that
+/// was cut off by the token budget yields no answer, exactly as before.
 enum QwenAskAnswer {
     static func withoutReasoning(_ raw: String) -> String {
+        removeGemmaChannels(removeThinkBlocks(raw))
+            .trimmingCharacters(in: .whitespacesAndNewlines)
+    }
+
+    /// Removes every `<think>…</think>` block. An unclosed `<think>` means the
+    /// reply was truncated mid-thought: everything from that opener onward is
+    /// dropped.
+    private static func removeThinkBlocks(_ raw: String) -> String {
         let openTag = "<think>"
         let closeTag = "</think>"
-        guard let start = raw.range(of: openTag) else {
-            return raw.trimmingCharacters(in: .whitespacesAndNewlines)
+        var text = raw
+        while let start = text.range(of: openTag) {
+            guard let end = text.range(of: closeTag, range: start.upperBound..<text.endIndex) else {
+                return String(text[..<start.lowerBound])
+            }
+            text.removeSubrange(start.lowerBound..<end.upperBound)
         }
-        guard let end = raw.range(of: closeTag, range: start.upperBound..<raw.endIndex) else {
-            // Truncated mid-thought: there is no answer in this response.
-            return ""
+        return text
+    }
+
+    /// Removes Gemma 4 labelled channels. `<|channel>content\n…<channel|>`
+    /// keeps its body; every other label (`thought`, unknown, or an unclosed
+    /// channel) is reasoning and is dropped. A stray closing marker is removed.
+    private static func removeGemmaChannels(_ raw: String) -> String {
+        let openTag = "<|channel>"
+        let closeTag = "<channel|>"
+        let responseLabels: Set<String> = ["content"]
+        guard raw.contains(openTag) || raw.contains(closeTag) else { return raw }
+
+        var output = ""
+        var rest = raw[...]
+        while let open = rest.range(of: openTag) {
+            output += String(rest[..<open.lowerBound])
+            let afterOpen = rest[open.upperBound...]
+            // The label sits on the opener's line: `<|channel>thought\n…`.
+            guard let lineEnd = afterOpen.firstIndex(where: { $0 == "\n" || $0 == "\r" }) else {
+                // Malformed opener with no label line: drop through its closing
+                // marker when there is one, otherwise drop the remainder.
+                if let close = afterOpen.range(of: closeTag) {
+                    rest = afterOpen[close.upperBound...]
+                } else {
+                    rest = raw[raw.endIndex...]
+                }
+                continue
+            }
+            let label = String(afterOpen[..<lineEnd]).trimmingCharacters(in: .whitespaces)
+            let bodyStart = afterOpen.index(after: lineEnd)
+            let bodyAndClose = afterOpen[bodyStart...]
+            if let close = bodyAndClose.range(of: closeTag) {
+                if responseLabels.contains(label) {
+                    output += String(bodyAndClose[..<close.lowerBound])
+                }
+                rest = bodyAndClose[close.upperBound...]
+            } else {
+                if responseLabels.contains(label) {
+                    output += String(bodyAndClose)
+                }
+                rest = raw[raw.endIndex...]
+            }
         }
-        return String(raw[end.upperBound...]).trimmingCharacters(in: .whitespacesAndNewlines)
+        output += String(rest)
+        return output.replacingOccurrences(of: closeTag, with: "")
     }
 }
 
@@ -403,22 +576,52 @@ enum QwenAskError: LocalizedError {
     case incompleteDownload
     case integrityMismatch
 
+    /// The copy is model-neutral on purpose: the same enum is thrown for
+    /// Qwen3, Qwen3.5 and Gemma 4, and it is shown verbatim in Settings, Ask,
+    /// summaries and downstream progress labels. The case set is fixed because
+    /// the pipeline switches over it exhaustively (`DownstreamInference`,
+    /// `SpeechEngineSettings`).
     var errorDescription: String? {
         switch self {
         case .unsupportedBuild:
-            "This build does not include the Qwen3 answer model."
+            "This build doesn't include an on-device answer model."
         case .modelNotDownloaded:
-            "Download the selected Qwen3 model in Settings first."
+            "Download the selected model in Settings first."
         case .modelNotLoaded:
-            "The Qwen3 answer model isn't loaded."
+            "The on-device answer model isn't loaded. Try again."
         case .promptTooLong:
-            "The evidence is too long for the Qwen3 context window."
+            "The evidence is too long for the selected model's context window."
         case .incompleteDownload:
-            "The Qwen3 answer model download is incomplete. Try again."
+            "The model download is incomplete. Download it again in Settings; finished files are kept."
         case .integrityMismatch:
-            "Qwen3 did not match the expected files. Remove the model and download it again."
+            "The selected model didn't match its expected files. Remove it in Settings, then download it again."
         }
     }
+}
+
+/// A weight/tokenizer/config load failure, described for the person holding
+/// the phone instead of surfacing the raw MLX or factory error. The underlying
+/// text is kept as `failureReason` for diagnostics, never as the headline.
+/// The pipeline's classifiers read `description` (friendly text) and place it
+/// under "the model failed" / an unknown downstream issue; the self-test still
+/// classifies it as `.loadFailed` because it is thrown before `.responding`.
+struct QwenAskModelLoadError: LocalizedError, CustomStringConvertible {
+    let modelName: String
+    let underlying: String
+
+    init(weights: QwenAskWeights, underlying: String) {
+        self.modelName = weights.displayName
+        self.underlying = underlying
+    }
+
+    var errorDescription: String? {
+        "\(modelName) couldn't be loaded on this device. It may need more memory "
+            + "than is available right now; close other apps and try again, or "
+            + "choose a smaller model in Settings."
+    }
+
+    var failureReason: String? { underlying }
+    var description: String { errorDescription ?? modelName }
 }
 
 // MARK: - Model self-test (Build 37)
@@ -578,9 +781,10 @@ enum ModelSelfTestRequest {
     static let instructions = "This is a device self-test. Reply with exactly the word OK and nothing else."
     static let prompt = "Reply with exactly: OK"
 
-    /// Qwen3 renders its chat template with thinking on and the adapter has
-    /// no seam to switch it off, so a short reasoning block can precede the
-    /// reply. 96 tokens still bounds the test to a moment of work.
+    /// Thinking is forced off in `QwenTokenizerBridge`, so the MLX models
+    /// should answer directly. The budget stays at 96 tokens: if a model
+    /// spends a few tokens on a preamble there is still room for "OK", and the
+    /// test remains a moment of work rather than a long generation.
     static let qwenMaximumResponseTokens = 96
     static let appleMaximumResponseTokens = 16
 }
@@ -602,7 +806,7 @@ struct ModelSelfTestReply: Equatable, Sendable {
 
     /// The test passes when the engine generated anything: it proves the
     /// selected weights load on this device and decode. Whether a tiny "OK"
-    /// survives Qwen3's reasoning block is reported, not required.
+    /// survives a stray reasoning block is reported, not required.
     var generatedSomething: Bool { generatedCharacters > 0 }
 }
 
@@ -667,7 +871,7 @@ final class QwenAskModelDownloader {
                 of: repo,
                 kind: .model,
                 revision: weights.revision,
-                matching: ["*.safetensors", "*.json", "*.jinja"],
+                matching: weights.snapshotFiles,
                 progressHandler: { snapshotProgress in
                     let total = snapshotProgress.totalUnitCount
                     let fraction = total > 0
@@ -708,14 +912,28 @@ struct QwenTokenizerBridge: MLXLMCommon.Tokenizer {
     var eosToken: String? { upstream.eosToken }
     var unknownToken: String? { upstream.unknownToken }
 
+    /// Renders the snapshot's `chat_template.jinja` with thinking forced off.
+    ///
+    /// `enable_thinking` is the one template flag shared by all pinned
+    /// families: Qwen3/Qwen3.5 prefill a closed `<think>…</think>` block when
+    /// it is false, and Gemma 4 omits the `<|think|>` control token from its
+    /// system turn (with it absent, E2B/E4B do not open a thought channel at
+    /// all). The override must live here rather than relying on the adapter's
+    /// reasoning suppression because `MLXLanguageModel` only re-renders the
+    /// unconstrained path with a suppression context; the guided/schema path
+    /// renders the prompt once with no `additionalContext`, where Qwen3.5's
+    /// template default (`enable_thinking` unset means thinking on) would
+    /// otherwise open `<think>` ahead of the grammar-constrained JSON.
     func applyChatTemplate(
         messages: [[String: any Sendable]],
         tools: [[String: any Sendable]]?,
         additionalContext: [String: any Sendable]?
     ) throws -> [Int] {
         do {
+            var context = additionalContext ?? [:]
+            context["enable_thinking"] = false
             return try upstream.applyChatTemplate(
-                messages: messages, tools: tools, additionalContext: additionalContext
+                messages: messages, tools: tools, additionalContext: context
             )
         } catch Tokenizers.TokenizerError.missingChatTemplate {
             throw MLXLMCommon.TokenizerError.missingChatTemplate
@@ -745,30 +963,95 @@ enum QwenAskGeneration {
         )
     }
 
-    /// The exact `MLXLanguageModel` construction the package documents: the
+    /// The `MLXLanguageModel` construction the package documents: the
     /// configuration identifies the snapshot, `weightsLocation` resolves the
     /// same directory the loader downloads into (so availability and
-    /// `isInstalled` agree), and `load` is the HuggingFace wiring.
+    /// `isInstalled` agree), and `load` reads only that installed directory.
+    ///
+    /// Capabilities stay `[.guidedGeneration]`: the app never asks for
+    /// `.reasoning` (thinking is forced off in the tokenizer bridge), and on
+    /// the plain path the adapter sees the resolved reasoning configuration
+    /// but no declared `.reasoning`, so it re-renders with thinking disabled
+    /// and drops any reasoning events the model still emits. All three pinned
+    /// families are toggleable (`templateFlag`), never `alwaysOn`, so that
+    /// suppression gate succeeds for every model.
     static func makeModel(weights: QwenAskWeights, progress: LoadProgressHandlers) -> MLXLanguageModel {
         MLXLanguageModel(
             configuration: ModelConfiguration(
-                id: weights.repoID, revision: weights.revision, extraEOSTokens: ["<|im_end|>"]
+                id: weights.repoID, revision: weights.revision,
+                extraEOSTokens: weights.extraEOSTokens
             ),
             capabilities: [.guidedGeneration],
             weightsLocation: { _ in weights.modelDirectory },
             progress: progress,
             load: { _, loadProgress in
-                try await loadModelContainer(
-                    from: weights.modelDirectory,
-                    using: QwenTokenizerLoader(),
-                    progress: loadProgress
-                )
+                try await loadContainer(weights: weights, progress: loadProgress)
             }
+        )
+    }
+
+    /// Loads one installed pinned snapshot through `LLMModelFactory`.
+    ///
+    /// `loadModelContainer(from:using:progress:)` builds a default
+    /// `ModelConfiguration(directory:)` with no `extraEOSTokens`. The factory
+    /// stores the configuration it is handed on the loaded `ModelContext`, and
+    /// that loaded copy — not the `MLXLanguageModel` descriptor — is what both
+    /// generation loops read for EOS ids and stop strings. Loading through
+    /// `loadContainer(from:using:configuration:progress:)` keeps the pinned
+    /// turn-end token (`<turn|>` for Gemma 4, `<|im_end|>` for Qwen3/Qwen3.5)
+    /// in that copy and preserves weight-load progress reporting.
+    ///
+    /// The downloader passed to the factory is never called: the
+    /// configuration names local `.directory` sources for both model and
+    /// tokenizer, and `resolve` only reaches a downloader for `.id` sources.
+    static func loadContainer(
+        weights: QwenAskWeights,
+        progress: LoadProgressHandlers
+    ) async throws -> ModelContainer {
+        var configuration = ModelConfiguration(
+            directory: weights.modelDirectory,
+            extraEOSTokens: weights.extraEOSTokens
+        )
+        // The mlx-vlm checkpoints carry vision/audio towers that this app
+        // never runs. `LLMModelFactory` already leaves unread every component
+        // namespace the text model has no module for (Gemma 4's vision and
+        // audio towers and Qwen3.5's vision tower stay on disk); naming them
+        // here states the intent and covers any future on-demand wiring.
+        configuration.excludedComponents = [.vision, .audio]
+        return try await LLMModelFactory.shared.loadContainer(
+            from: OfflineOnlyDownloader(),
+            using: QwenTokenizerLoader(),
+            configuration: configuration,
+            progress: progress
         )
     }
 }
 
-/// The on-demand Qwen3 generator.
+/// Stands in for the Hugging Face downloader on the local-only load path.
+/// `QwenAskWeights.isInstalled()` has already checked every pinned file, and
+/// `resolve` never calls a downloader for a `.directory` configuration; a
+/// call here would mean a load escaped the app-owned cache and is reported
+/// instead of triggering a second download.
+private struct OfflineOnlyDownloader: Downloader {
+    struct UnexpectedRequest: LocalizedError {
+        let id: String
+        var errorDescription: String? {
+            "\(id) isn't installed in Hootz's model folder. Download it again in Settings."
+        }
+    }
+
+    func download(
+        id: String,
+        revision: String?,
+        matching patterns: [String],
+        useLatest: Bool,
+        progressHandler: @Sendable @escaping (Progress) -> Void
+    ) async throws -> URL {
+        throw UnexpectedRequest(id: id)
+    }
+}
+
+/// The on-demand answer generator (Qwen3, Qwen3.5 or Gemma 4).
 ///
 /// Lifetime is owned by `ModelMemoryArbiter`: `loadIfNeeded` runs under the Ask
 /// lease and `unload` runs before the lease is released, whether the answer
@@ -788,7 +1071,7 @@ actor QwenAskModel: QwenAskResidentModel {
     /// every Ask and summary caller, so the production path is unchanged.
     private var stageHandler: (@Sendable @MainActor (ModelSelfTestStage) -> Void)?
 
-    /// Optional weight-load progress (0…1), for the "Loading Qwen3…" status.
+    /// Optional weight-load progress (0…1), for the "Loading <model>…" status.
     func setProgressHandler(_ handler: (@Sendable (Double) -> Void)?) {
         progressHandler = handler
     }
@@ -830,7 +1113,22 @@ actor QwenAskModel: QwenAskResidentModel {
             )
         )
         model = loaded
-        try await loaded.preload()
+        do {
+            try await loaded.preload()
+        } catch {
+            // Cancellation keeps flowing through the arbiter's normal path so
+            // it is still reported as cancelled, not as a model failure.
+            if Task.isCancelled || error is CancellationError
+                || (error as? URLError)?.code == .cancelled
+            {
+                throw error
+            }
+            // The arbiter's catch block calls `unload()`, which evicts the
+            // adapter cache entry and frees anything the failed load staged.
+            throw QwenAskModelLoadError(
+                weights: weights, underlying: String(describing: error)
+            )
+        }
         try Task.checkCancellation()
         handler?(1)
     }
@@ -848,16 +1146,25 @@ actor QwenAskModel: QwenAskResidentModel {
     }
 
     /// Answers one question. Requires `loadIfNeeded` to have run under the
-    /// arbiter's lease. The budget comes from the real tokenizer, so an
-    /// over-long prompt is refused rather than silently truncated
-    /// mid-citation.
+    /// arbiter's lease. The budget comes from the real tokenizer and the
+    /// selected model's own context window, so an over-long prompt is refused
+    /// rather than silently truncated mid-citation.
     func answer(prompt: String) async throws -> String {
         guard let model else { throw QwenAskError.modelNotLoaded }
 
         let container = try await model.loadContainer()
         let tokenizer = await container.tokenizer
         let promptTokens = tokenizer.encode(text: prompt, addSpecialTokens: false).count
-        let budget = QwenAskLimits.answerTokenBudget(promptTokens: promptTokens)
+        // The system instructions and the chat template's role markers sit
+        // outside the counted prompt; 16 tokens covers the framing of every
+        // pinned template (`<|im_start|>…`, `<|turn>model\n`, `<|im_end|>`).
+        let framingTokens = tokenizer.encode(
+            text: QwenAskPrompt.systemInstructions, addSpecialTokens: false
+        ).count + 16
+        let budget = QwenAskLimits.answerTokenBudget(
+            promptTokens: promptTokens + framingTokens,
+            contextWindowTokens: weights.contextWindowTokens
+        )
         guard budget > 0 else { throw QwenAskError.promptTooLong }
 
         // One fresh session per question, exactly like the Apple path: follow-up
@@ -895,8 +1202,14 @@ actor QwenAskModel: QwenAskResidentModel {
         guard let model else { throw QwenAskError.modelNotLoaded }
         try Task.checkCancellation()
         let session = LanguageModelSession(model: model)
+        // Legacy Qwen3 keeps its `/no_think` soft switch alongside the
+        // template flag. Qwen3.5 and Gemma 4 have no such suffix — appending
+        // it would only add literal text to their user turn — and get the
+        // non-thinking prompt from `enable_thinking = false` in the bridge,
+        // with any reasoning routed out by the template and the cleanup below.
+        let adaptedPrompt = weights.isLegacyQwen3 ? prompt + "\n/no_think" : prompt
         let response = try await session.respond(
-            to: prompt + "\n/no_think",
+            to: adaptedPrompt,
             options: QwenAskGeneration.options(maxAnswerTokens: maximumResponseTokens),
             contextOptions: ContextOptions()
         )
@@ -929,7 +1242,7 @@ actor QwenAskModel: QwenAskResidentModel {
     }
 }
 
-// MARK: - Self-test (Qwen3)
+// MARK: - Self-test (on-device MLX model)
 
 extension QwenAskModel {
     /// Build 37: the Settings self-test for one pinned size. The weights are
